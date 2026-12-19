@@ -1,0 +1,1032 @@
+$ErrorActionPreference = "Stop"
+
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$script:RepoRoot = [System.IO.Path]::GetFullPath((Join-Path -Path $PSScriptRoot -ChildPath ".."))
+$script:BuildScript = Join-Path -Path $script:RepoRoot -ChildPath "build_release.ps1"
+$script:InstallScript = Join-Path -Path $script:RepoRoot -ChildPath "install_lmstudio_translator.ps1"
+$script:RealSourceAs = Join-Path -Path $script:RepoRoot -ChildPath "SubtitleTranslate - LM Studio.as"
+$script:ExpectedZipEntries = @(
+	"LICENSE",
+	"README.ko.md",
+	"README.md",
+	"SubtitleTranslate - LM Studio.as",
+	"install_lmstudio_translator.ps1"
+)
+[System.Array]::Sort($script:ExpectedZipEntries, [System.StringComparer]::Ordinal)
+
+$script:PassCount = 0
+$script:FailCount = 0
+$script:SkipCount = 0
+$script:Failures = New-Object System.Collections.Generic.List[string]
+$script:SkipPrefix = "__TEST_SKIP__:"
+
+function Assert-True {
+	param(
+		[bool]$Condition,
+		[string]$Message
+	)
+
+	if (-not $Condition) {
+		throw $Message
+	}
+}
+
+function Assert-Equal {
+	param(
+		$Expected,
+		$Actual,
+		[string]$Message
+	)
+
+	if ($Expected -ne $Actual) {
+		throw "$Message (expected: '$Expected', actual: '$Actual')"
+	}
+}
+
+function Skip-Test {
+	param(
+		[string]$Reason
+	)
+
+	throw ($script:SkipPrefix + $Reason)
+}
+
+function Invoke-Test {
+	param(
+		[string]$Name,
+		[scriptblock]$Action
+	)
+
+	try {
+		& $Action
+		$script:PassCount++
+		Write-Host "[PASS] $Name"
+	}
+	catch {
+		$msg = $_.Exception.Message
+		if ($null -ne $msg -and $msg.StartsWith($script:SkipPrefix, [System.StringComparison]::Ordinal)) {
+			$reason = $msg.Substring($script:SkipPrefix.Length)
+			$script:SkipCount++
+			Write-Host "[SKIP] $Name - $reason"
+		}
+		else {
+			$script:FailCount++
+			$script:Failures.Add("${Name}: $msg")
+			Write-Host "[FAIL] $Name - $msg"
+		}
+	}
+}
+
+function Format-WindowsArgument {
+	param(
+		[string]$Arg
+	)
+
+	if ($null -eq $Arg) {
+		return '""'
+	}
+
+	if ($Arg.Length -eq 0) {
+		return '""'
+	}
+
+	$needsQuotes = $false
+	foreach ($ch in $Arg.ToCharArray()) {
+		if ($ch -eq ' ' -or $ch -eq "`t" -or $ch -eq '"') {
+			$needsQuotes = $true
+			break
+		}
+	}
+
+	if (-not $needsQuotes) {
+		return $Arg
+	}
+
+	$sb = New-Object System.Text.StringBuilder
+	[void]$sb.Append('"')
+	$backslashCount = 0
+	for ($i = 0; $i -lt $Arg.Length; $i++) {
+		$ch = $Arg[$i]
+		if ($ch -eq '\') {
+			$backslashCount++
+		}
+		elseif ($ch -eq '"') {
+			if ($backslashCount -gt 0) {
+				[void]$sb.Append('\', $backslashCount * 2)
+				$backslashCount = 0
+			}
+			[void]$sb.Append('\"')
+		}
+		else {
+			if ($backslashCount -gt 0) {
+				[void]$sb.Append('\', $backslashCount)
+				$backslashCount = 0
+			}
+			[void]$sb.Append($ch)
+		}
+	}
+	if ($backslashCount -gt 0) {
+		[void]$sb.Append('\', $backslashCount * 2)
+	}
+	[void]$sb.Append('"')
+	return $sb.ToString()
+}
+
+function Invoke-PowerShellProcess {
+	param(
+		[string[]]$Arguments,
+		[string]$WorkingDirectory = ""
+	)
+
+	$psExe = Join-Path -Path $PSHOME -ChildPath "powershell.exe"
+	$psi = New-Object System.Diagnostics.ProcessStartInfo
+	$psi.FileName = $psExe
+	$quoted = New-Object System.Collections.Generic.List[string]
+	foreach ($a in $Arguments) {
+		$quoted.Add((Format-WindowsArgument -Arg $a))
+	}
+	$psi.Arguments = ($quoted.ToArray() -join " ")
+	$psi.UseShellExecute = $false
+	$psi.RedirectStandardOutput = $true
+	$psi.RedirectStandardError = $true
+	$psi.CreateNoWindow = $true
+	if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+		$psi.WorkingDirectory = $WorkingDirectory
+	}
+
+	$proc = New-Object System.Diagnostics.Process
+	$proc.StartInfo = $psi
+	[void]$proc.Start()
+	$stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+	$stderrTask = $proc.StandardError.ReadToEndAsync()
+	$proc.WaitForExit()
+	$stdout = $stdoutTask.GetAwaiter().GetResult()
+	$stderr = $stderrTask.GetAwaiter().GetResult()
+	$exitCode = $proc.ExitCode
+	$proc.Dispose()
+
+	return [pscustomobject]@{
+		ExitCode = $exitCode
+		StdOut   = $stdout
+		StdErr   = $stderr
+		Combined = ($stdout + "`r`n" + $stderr)
+	}
+}
+
+function Invoke-ScriptFile {
+	param(
+		[string]$ScriptPath,
+		[string[]]$ScriptArgs = @(),
+		[string]$WorkingDirectory = ""
+	)
+
+	$allArgs = New-Object System.Collections.Generic.List[string]
+	$allArgs.Add("-NoProfile")
+	$allArgs.Add("-ExecutionPolicy")
+	$allArgs.Add("Bypass")
+	$allArgs.Add("-File")
+	$allArgs.Add($ScriptPath)
+	foreach ($a in $ScriptArgs) {
+		$allArgs.Add($a)
+	}
+
+	return Invoke-PowerShellProcess -Arguments $allArgs.ToArray() -WorkingDirectory $WorkingDirectory
+}
+
+function Invoke-PowerShellCommand {
+	param(
+		[string]$Command,
+		[string]$WorkingDirectory = ""
+	)
+
+	$allArgs = @(
+		"-NoProfile",
+		"-ExecutionPolicy",
+		"Bypass",
+		"-Command",
+		$Command
+	)
+	return Invoke-PowerShellProcess -Arguments $allArgs -WorkingDirectory $WorkingDirectory
+}
+
+function Get-Sha256 {
+	param(
+		[string]$Path
+	)
+
+	return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+}
+
+function Assert-ZipExactEntries {
+	param(
+		[string]$ZipPath
+	)
+
+	Assert-True (Test-Path -LiteralPath $ZipPath -PathType Leaf) "Expected ZIP archive to exist: $ZipPath"
+	$archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+	try {
+		$actualNames = [string[]]@($archive.Entries | ForEach-Object { $_.FullName })
+		Assert-Equal $script:ExpectedZipEntries.Length $actualNames.Length "ZIP entry count mismatch in $ZipPath"
+		[System.Array]::Sort($actualNames, [System.StringComparer]::Ordinal)
+		for ($i = 0; $i -lt $script:ExpectedZipEntries.Length; $i++) {
+			if ($actualNames[$i] -cne $script:ExpectedZipEntries[$i]) {
+				throw "ZIP entry mismatch at index ${i}: expected '$($script:ExpectedZipEntries[$i])', found '$($actualNames[$i])'"
+			}
+		}
+	}
+	finally {
+		$archive.Dispose()
+	}
+}
+
+function Assert-NoTempFilesInDir {
+	param(
+		[string]$DirectoryPath
+	)
+
+	if (-not (Test-Path -LiteralPath $DirectoryPath -PathType Container)) {
+		return
+	}
+	$files = [System.IO.Directory]::GetFiles($DirectoryPath)
+	foreach ($f in $files) {
+		$name = [System.IO.Path]::GetFileName($f)
+		if ($name -like "*.tmp-codex-*" -or $name -like "*.tmp-*.zip") {
+			throw "Stray temporary file left behind: $f"
+		}
+	}
+}
+
+function Assert-StaticScriptIntegrity {
+	param(
+		[string]$ScriptPath
+	)
+
+	Assert-True (Test-Path -LiteralPath $ScriptPath -PathType Leaf) "Script not found: $ScriptPath"
+
+	$tokens = $null
+	$parseErrors = $null
+	[void][System.Management.Automation.Language.Parser]::ParseFile($ScriptPath, [ref]$tokens, [ref]$parseErrors)
+	Assert-Equal 0 $parseErrors.Count "Expected 0 parse errors for $ScriptPath"
+
+	$bytes = [System.IO.File]::ReadAllBytes($ScriptPath)
+	Assert-True ($bytes.Length -gt 0) "Script is empty: $ScriptPath"
+
+	$hasUtf8Bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+	Assert-True (-not $hasUtf8Bom) "Script must not have a UTF-8 BOM: $ScriptPath"
+
+	$nonAsciiCount = 0
+	$bareLfCount = 0
+	$bareCrCount = 0
+	for ($i = 0; $i -lt $bytes.Length; $i++) {
+		$b = $bytes[$i]
+		if ($b -ge 0x80) {
+			$nonAsciiCount++
+		}
+		if ($b -eq 0x0A) {
+			if ($i -eq 0 -or $bytes[$i - 1] -ne 0x0D) {
+				$bareLfCount++
+			}
+		}
+		elseif ($b -eq 0x0D) {
+			if ($i -eq ($bytes.Length - 1) -or $bytes[$i + 1] -ne 0x0A) {
+				$bareCrCount++
+			}
+		}
+	}
+
+	Assert-Equal 0 $nonAsciiCount "Script must be pure ASCII (< 0x80): $ScriptPath"
+	Assert-Equal 0 $bareLfCount "Script must have 0 bare LF bytes: $ScriptPath"
+	Assert-Equal 0 $bareCrCount "Script must have 0 bare CR bytes: $ScriptPath"
+}
+
+function Remove-ReparseOrDirectorySafe {
+	param(
+		[string]$Path
+	)
+
+	if ([string]::IsNullOrWhiteSpace($Path)) {
+		return
+	}
+
+	$exists = $false
+	$attrs = $null
+	try {
+		$attrs = [System.IO.File]::GetAttributes($Path)
+		$exists = $true
+	}
+	catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+		$exists = $false
+	}
+
+	if (-not $exists) {
+		return
+	}
+
+	$isReparse = (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+	$isDir = (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0)
+
+	if ($isReparse) {
+		if ($isDir) {
+			try {
+				[System.IO.Directory]::Delete($Path, $false)
+			}
+			catch {
+				& cmd.exe /c rmdir "$Path" | Out-Null
+			}
+		}
+		else {
+			[System.IO.File]::Delete($Path)
+		}
+		return
+	}
+
+	if (-not $isDir) {
+		$clearMask = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+		if (($attrs -band $clearMask) -ne 0) {
+			[System.IO.File]::SetAttributes($Path, ($attrs -band (-bnot $clearMask)))
+		}
+		[System.IO.File]::Delete($Path)
+		return
+	}
+
+	foreach ($subDir in [System.IO.Directory]::GetDirectories($Path)) {
+		Remove-ReparseOrDirectorySafe -Path $subDir
+	}
+	foreach ($file in [System.IO.Directory]::GetFiles($Path)) {
+		Remove-ReparseOrDirectorySafe -Path $file
+	}
+
+	$clearDirMask = [System.IO.FileAttributes]::ReadOnly -bor [System.IO.FileAttributes]::Hidden -bor [System.IO.FileAttributes]::System
+	if (($attrs -band $clearDirMask) -ne 0) {
+		[System.IO.File]::SetAttributes($Path, ($attrs -band (-bnot $clearDirMask)))
+	}
+	[System.IO.Directory]::Delete($Path, $false)
+}
+
+function Try-CreateFileSymlink {
+	param(
+		[string]$LinkPath,
+		[string]$TargetPath
+	)
+
+	try {
+		New-Item -ItemType SymbolicLink -Path $LinkPath -Target $TargetPath -ErrorAction Stop | Out-Null
+		return $true
+	}
+	catch {
+		return $false
+	}
+}
+
+function Get-ShortPathViaCmd {
+	param(
+		[string]$LongPath
+	)
+
+	$psi = New-Object System.Diagnostics.ProcessStartInfo
+	$psi.FileName = "cmd.exe"
+	$psi.Arguments = "/c for %I in (`"$LongPath`") do @echo %~sI"
+	$psi.UseShellExecute = $false
+	$psi.RedirectStandardOutput = $true
+	$psi.RedirectStandardError = $true
+	$psi.CreateNoWindow = $true
+	$proc = New-Object System.Diagnostics.Process
+	$proc.StartInfo = $psi
+	[void]$proc.Start()
+	$stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+	$stderrTask = $proc.StandardError.ReadToEndAsync()
+	$proc.WaitForExit()
+	$out = $stdoutTask.GetAwaiter().GetResult().Trim()
+	[void]$stderrTask.GetAwaiter().GetResult()
+	$proc.Dispose()
+	return $out
+}
+
+function Get-RepoArtifactSnapshot {
+	$distDir = Join-Path -Path $script:RepoRoot -ChildPath "dist"
+	$repoLog = Join-Path -Path $script:RepoRoot -ChildPath "install_lmstudio_translator.log"
+	$distZip = Join-Path -Path $distDir -ChildPath "potplayer-lmstudio-translate.zip"
+
+	return [pscustomobject]@{
+		RepoLogExists = (Test-Path -LiteralPath $repoLog -PathType Leaf)
+		RepoLogHash   = $(if (Test-Path -LiteralPath $repoLog -PathType Leaf) { Get-Sha256 -Path $repoLog } else { "" })
+		DistZipExists = (Test-Path -LiteralPath $distZip -PathType Leaf)
+		DistZipHash   = $(if (Test-Path -LiteralPath $distZip -PathType Leaf) { Get-Sha256 -Path $distZip } else { "" })
+	}
+}
+
+$tempRoot = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("potplayer-ps-verify-" + [guid]::NewGuid().ToString("N"))
+[System.IO.Directory]::CreateDirectory($tempRoot) | Out-Null
+
+$repoSnapshotBefore = Get-RepoArtifactSnapshot
+
+try {
+	# -------------------------------------------------------------------------
+	# 1. Static checks on build_release.ps1 and install_lmstudio_translator.ps1
+	# -------------------------------------------------------------------------
+	Invoke-Test "Static: build_release.ps1 parses cleanly, pure ASCII, no BOM, CRLF only" {
+		Assert-StaticScriptIntegrity -ScriptPath $script:BuildScript
+	}
+
+	Invoke-Test "Static: install_lmstudio_translator.ps1 parses cleanly, pure ASCII, no BOM, CRLF only" {
+		Assert-StaticScriptIntegrity -ScriptPath $script:InstallScript
+	}
+
+	# -------------------------------------------------------------------------
+	# 2. build_release.ps1 end-to-end tests
+	# -------------------------------------------------------------------------
+	$buildBase = Join-Path -Path $tempRoot -ChildPath "build"
+	[System.IO.Directory]::CreateDirectory($buildBase) | Out-Null
+
+	Invoke-Test "Build: valid build into isolated temp dir produces exact 5 case-sensitive entries" {
+		$outDir = Join-Path -Path $buildBase -ChildPath "valid"
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		$zipPath = Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip"
+		Assert-ZipExactEntries -ZipPath $zipPath
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
+	Invoke-Test "Build: valid build into bracketed literal dir out[1]" {
+		$outDir = Join-Path -Path $buildBase -ChildPath "out[1]"
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		$zipPath = Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip"
+		Assert-ZipExactEntries -ZipPath $zipPath
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
+	Invoke-Test "Build: existing ReadOnly archive is replaced atomically" {
+		$outDir = Join-Path -Path $buildBase -ChildPath "readonly"
+		[System.IO.Directory]::CreateDirectory($outDir) | Out-Null
+		$zipPath = Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip"
+		[System.IO.File]::WriteAllText($zipPath, "old readonly placeholder")
+		$oldHash = Get-Sha256 -Path $zipPath
+		[System.IO.File]::SetAttributes($zipPath, [System.IO.FileAttributes]::ReadOnly)
+
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		Assert-ZipExactEntries -ZipPath $zipPath
+		$newHash = Get-Sha256 -Path $zipPath
+		Assert-True ($newHash -ne $oldHash) "Expected ReadOnly archive to be replaced with new ZIP"
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
+	Invoke-Test "Build: existing Hidden archive is rejected and preserved intact" {
+		$outDir = Join-Path -Path $buildBase -ChildPath "hidden"
+		[System.IO.Directory]::CreateDirectory($outDir) | Out-Null
+		$zipPath = Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip"
+		[System.IO.File]::WriteAllText($zipPath, "precious hidden bytes")
+		$oldHash = Get-Sha256 -Path $zipPath
+		[System.IO.File]::SetAttributes($zipPath, [System.IO.FileAttributes]::Hidden)
+
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when archive is Hidden"
+		Assert-True (Test-Path -LiteralPath $zipPath -PathType Leaf) "Hidden archive should still exist"
+		$attrs = [System.IO.File]::GetAttributes($zipPath)
+		Assert-True (($attrs -band [System.IO.FileAttributes]::Hidden) -ne 0) "Hidden attribute should be preserved"
+		Assert-Equal $oldHash (Get-Sha256 -Path $zipPath) "Hidden archive contents must remain unchanged"
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
+	Invoke-Test "Build: non-FileSystem PSDrive (Env:\TEMP and relative path from HKCU:\) rejected" {
+		$resEnv = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", "Env:\TEMP")
+		Assert-True ($resEnv.ExitCode -ne 0) "Expected non-zero exit for Env:\TEMP"
+
+		$cmd = "Push-Location HKCU:\; & '$($script:BuildScript.Replace("'", "''"))' -OutputDir 'Software'"
+		$resHkcu = Invoke-PowerShellCommand -Command $cmd
+		Assert-True ($resHkcu.ExitCode -ne 0) "Expected non-zero exit for relative path from HKCU:\"
+	}
+
+	Invoke-Test "Build: -OutputDir '.\LICENSE\' (trailing slash on existing file) rejected" {
+		$licensePath = Join-Path -Path $script:RepoRoot -ChildPath "LICENSE"
+		$licenseHashBefore = Get-Sha256 -Path $licensePath
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", ".\LICENSE\") -WorkingDirectory $script:RepoRoot
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for -OutputDir '.\LICENSE\'"
+		Assert-Equal $licenseHashBefore (Get-Sha256 -Path $licensePath) "LICENSE file must remain untouched"
+	}
+
+	Invoke-Test "Build: directory existing at zipPath rejected and preserved" {
+		$outDir = Join-Path -Path $buildBase -ChildPath "dir-at-zip"
+		$zipDir = Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip"
+		[System.IO.Directory]::CreateDirectory($zipDir) | Out-Null
+		$sentinel = Join-Path -Path $zipDir -ChildPath "keep.txt"
+		[System.IO.File]::WriteAllText($sentinel, "do not delete")
+
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when directory exists at zipPath"
+		Assert-True (Test-Path -LiteralPath $zipDir -PathType Container) "Directory at zipPath must be preserved"
+		Assert-True (Test-Path -LiteralPath $sentinel -PathType Leaf) "Sentinel inside directory must be preserved"
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
+	Invoke-Test "Build: failure preserves pre-existing valid ZIP (sandbox missing LICENSE)" {
+		$sandboxDir = Join-Path -Path $buildBase -ChildPath "sandbox-missing-license"
+		$sandboxOut = Join-Path -Path $buildBase -ChildPath "sandbox-out"
+		[System.IO.Directory]::CreateDirectory($sandboxDir) | Out-Null
+		[System.IO.Directory]::CreateDirectory($sandboxOut) | Out-Null
+
+		foreach ($rel in @("build_release.ps1", "SubtitleTranslate - LM Studio.as", "install_lmstudio_translator.ps1", "README.md", "README.ko.md")) {
+			Copy-Item -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath $rel) -Destination (Join-Path -Path $sandboxDir -ChildPath $rel)
+		}
+
+		$seedZip = Join-Path -Path (Join-Path -Path $buildBase -ChildPath "valid") -ChildPath "potplayer-lmstudio-translate.zip"
+		$existingZip = Join-Path -Path $sandboxOut -ChildPath "potplayer-lmstudio-translate.zip"
+		Copy-Item -LiteralPath $seedZip -Destination $existingZip
+		$beforeBytes = [System.IO.File]::ReadAllBytes($existingZip)
+		$beforeHash = Get-Sha256 -Path $existingZip
+
+		$sandboxBuildScript = Join-Path -Path $sandboxDir -ChildPath "build_release.ps1"
+		$res = Invoke-ScriptFile -ScriptPath $sandboxBuildScript -ScriptArgs @("-OutputDir", $sandboxOut)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when LICENSE is missing"
+		Assert-True (Test-Path -LiteralPath $existingZip -PathType Leaf) "Existing valid ZIP must still exist"
+		Assert-Equal $beforeHash (Get-Sha256 -Path $existingZip) "Existing valid ZIP hash must be unchanged"
+		$afterBytes = [System.IO.File]::ReadAllBytes($existingZip)
+		Assert-Equal $beforeBytes.Length $afterBytes.Length "Existing valid ZIP length must be unchanged"
+		Assert-NoTempFilesInDir -DirectoryPath $sandboxOut
+	}
+
+	Invoke-Test "Build: wildcards, NTFS ADS, extended prefix, trailing dot, and reserved device name rejected" {
+		$badOutputs = @(
+			(Join-Path -Path $buildBase -ChildPath "out*"),
+			(Join-Path -Path $buildBase -ChildPath "out?"),
+			(Join-Path -Path $buildBase -ChildPath "out:stream"),
+			("\\?\" + (Join-Path -Path $buildBase -ChildPath "ext")),
+			(Join-Path -Path $buildBase -ChildPath "out."),
+			(Join-Path -Path $buildBase -ChildPath "CON")
+		)
+		foreach ($bad in $badOutputs) {
+			$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $bad)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for OutputDir '$bad'"
+		}
+	}
+
+	Invoke-Test "Build: junction reparse point as OutputDir and as OutputDir parent rejected" {
+		$targetDir = Join-Path -Path $buildBase -ChildPath "junc-target"
+		$juncDir = Join-Path -Path $buildBase -ChildPath "junc-link"
+		[System.IO.Directory]::CreateDirectory($targetDir) | Out-Null
+		New-Item -ItemType Junction -Path $juncDir -Target $targetDir | Out-Null
+
+		$resDirect = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $juncDir)
+		Assert-True ($resDirect.ExitCode -ne 0) "Expected non-zero exit when OutputDir is a junction"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($targetDir).Length) "Junction target dir must remain empty after direct junction rejection"
+
+		$childThroughJunc = Join-Path -Path $juncDir -ChildPath "nested"
+		$resParent = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $childThroughJunc)
+		Assert-True ($resParent.ExitCode -ne 0) "Expected non-zero exit when OutputDir parent is a junction"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($targetDir).Length) "Junction target dir must remain empty after parent junction rejection"
+	}
+
+	Invoke-Test "Build: file symlink at zipPath rejected (if symlink creation permitted)" {
+		$symDir = Join-Path -Path $buildBase -ChildPath "file-symlink"
+		[System.IO.Directory]::CreateDirectory($symDir) | Out-Null
+		$realTarget = Join-Path -Path $symDir -ChildPath "real-target.dat"
+		[System.IO.File]::WriteAllText($realTarget, "symlink target untouched")
+		$targetHash = Get-Sha256 -Path $realTarget
+		$symZip = Join-Path -Path $symDir -ChildPath "potplayer-lmstudio-translate.zip"
+
+		if (-not (Try-CreateFileSymlink -LinkPath $symZip -TargetPath $realTarget)) {
+			Skip-Test "File symlink creation not permitted for current user/session"
+		}
+
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $symDir)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when zipPath is a file symlink"
+		Assert-Equal $targetHash (Get-Sha256 -Path $realTarget) "Symlink target must remain untouched"
+		Assert-NoTempFilesInDir -DirectoryPath $symDir
+	}
+
+	# -------------------------------------------------------------------------
+	# 3. install_lmstudio_translator.ps1 end-to-end tests
+	# -------------------------------------------------------------------------
+	$instBase = Join-Path -Path $tempRoot -ChildPath "install"
+	[System.IO.Directory]::CreateDirectory($instBase) | Out-Null
+
+	$sampleSource = Join-Path -Path $instBase -ChildPath "source.as"
+	Copy-Item -LiteralPath $script:RealSourceAs -Destination $sampleSource
+	$sampleSourceHash = Get-Sha256 -Path $sampleSource
+
+	Invoke-Test "Install: fresh install verifies SHA-256 and log fields" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "fresh"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$destPath = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		Assert-True (Test-Path -LiteralPath $destPath -PathType Leaf) "Destination file must exist"
+		Assert-Equal $sampleSourceHash (Get-Sha256 -Path $destPath) "Installed file SHA-256 must match source"
+
+		Assert-True (Test-Path -LiteralPath $logPath -PathType Leaf) "Install log must exist"
+		$logLines = Get-Content -LiteralPath $logPath
+		Assert-True ($logLines -contains "OK") "Log must contain OK"
+		Assert-True ($logLines -contains "SourceHash=$sampleSourceHash") "Log must contain SourceHash="
+		Assert-True ($logLines -contains "InstalledHash=$sampleSourceHash") "Log must contain InstalledHash="
+		Assert-True ($logLines -contains "Backup=None") "Log must contain Backup=None"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: upgrade install over existing .as creates matching backup and logs BackupPath=" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "upgrade"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$destPath = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+		[System.IO.File]::WriteAllText($destPath, "// previous version content")
+		$origHash = Get-Sha256 -Path $destPath
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		Assert-Equal $sampleSourceHash (Get-Sha256 -Path $destPath) "Upgraded file SHA-256 must match source"
+
+		$backups = @(Get-ChildItem -LiteralPath $destDir -Force | Where-Object { $_.Name -like "*.bak-codex-*" })
+		Assert-Equal 1 $backups.Count "Expected exactly one .bak-codex-* backup file"
+		Assert-Equal $origHash (Get-Sha256 -Path $backups[0].FullName) "Backup SHA-256 must match original destination file"
+
+		$logLines = Get-Content -LiteralPath $logPath
+		Assert-True ($logLines -contains "OK") "Log must contain OK"
+		Assert-True ($logLines -contains ("BackupPath=" + $backups[0].FullName)) "Log must contain BackupPath="
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: upgrade install over ReadOnly existing .as succeeds and creates backup" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "upgrade-readonly"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$destPath = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+		[System.IO.File]::WriteAllText($destPath, "// readonly previous version")
+		$origHash = Get-Sha256 -Path $destPath
+		[System.IO.File]::SetAttributes($destPath, [System.IO.FileAttributes]::ReadOnly)
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		Assert-Equal $sampleSourceHash (Get-Sha256 -Path $destPath) "Destination SHA-256 must match source"
+
+		$backups = @(Get-ChildItem -LiteralPath $destDir -Force | Where-Object { $_.Name -like "*.bak-codex-*" })
+		Assert-Equal 1 $backups.Count "Expected exactly one backup file"
+		Assert-Equal $origHash (Get-Sha256 -Path $backups[0].FullName) "Backup SHA-256 must match original ReadOnly file"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: upgrade install over Hidden existing .as rejected and untouched" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "upgrade-hidden"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$destPath = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+		[System.IO.File]::WriteAllText($destPath, "// hidden previous version")
+		$origHash = Get-Sha256 -Path $destPath
+		[System.IO.File]::SetAttributes($destPath, [System.IO.FileAttributes]::Hidden)
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for Hidden destination"
+		Assert-Equal $origHash (Get-Sha256 -Path $destPath) "Hidden destination content must remain untouched"
+		$attrs = [System.IO.File]::GetAttributes($destPath)
+		Assert-True (($attrs -band [System.IO.FileAttributes]::Hidden) -ne 0) "Hidden attribute must remain set"
+
+		$backups = @(Get-ChildItem -LiteralPath $destDir -Force | Where-Object { $_.Name -like "*.bak-codex-*" })
+		Assert-Equal 0 $backups.Count "No backup should be created on Hidden rejection"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: bracketed literal path dest[1]\sub[2].as succeeds" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "brackets"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest[1]"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$destPath = Join-Path -Path $destDir -ChildPath "sub[2].as"
+		$logPath = Join-Path -Path $destDir -ChildPath "install[3].log"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0. Output: $($res.Combined)"
+		Assert-True (Test-Path -LiteralPath $destPath -PathType Leaf) "Bracketed destination file must exist"
+		Assert-Equal $sampleSourceHash (Get-Sha256 -Path $destPath) "Bracketed destination SHA-256 must match source"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: same-file collisions (Log==Source, Log==Dest, Source==Dest) rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "collisions"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$src = Join-Path -Path $caseDir -ChildPath "src.as"
+		$dst = Join-Path -Path $caseDir -ChildPath "dst.as"
+		$log = Join-Path -Path $caseDir -ChildPath "ok.log"
+		[System.IO.File]::WriteAllText($src, "// collision source content")
+		$srcHash = Get-Sha256 -Path $src
+
+		$r1 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", $dst, "-LogPath", $src)
+		Assert-True ($r1.ExitCode -ne 0) "Expected non-zero exit when LogPath == SourcePath"
+		Assert-Equal $srcHash (Get-Sha256 -Path $src) "Source file must remain untouched (Log==Source)"
+		Assert-True (-not (Test-Path -LiteralPath $dst -PathType Leaf)) "Destination should not be created when Log==Source"
+
+		[System.IO.File]::WriteAllText($dst, "// collision existing dest")
+		$dstHash = Get-Sha256 -Path $dst
+		$r2 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", $dst, "-LogPath", $dst)
+		Assert-True ($r2.ExitCode -ne 0) "Expected non-zero exit when LogPath == DestinationPath"
+		Assert-Equal $srcHash (Get-Sha256 -Path $src) "Source file must remain untouched (Log==Dest)"
+		Assert-Equal $dstHash (Get-Sha256 -Path $dst) "Destination file must remain untouched (Log==Dest)"
+
+		$r3 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", $src, "-LogPath", $log)
+		Assert-True ($r3.ExitCode -ne 0) "Expected non-zero exit when SourcePath == DestinationPath"
+		Assert-Equal $srcHash (Get-Sha256 -Path $src) "Source file must remain untouched (Source==Dest)"
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: same-file alias collisions (trailing space, trailing dot, extended prefix) rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "collision-aliases"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$src = Join-Path -Path $caseDir -ChildPath "src.as"
+		$dst = Join-Path -Path $caseDir -ChildPath "dst.as"
+		$log = Join-Path -Path $caseDir -ChildPath "ok.log"
+		[System.IO.File]::WriteAllText($src, "// alias source content")
+		$srcHash = Get-Sha256 -Path $src
+
+		$aliases = @(
+			("$src "),
+			("$src."),
+			("\\?\$src")
+		)
+
+		foreach ($alias in $aliases) {
+			$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", $dst, "-LogPath", $alias)
+			Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit for LogPath alias '$alias'"
+			Assert-Equal $srcHash (Get-Sha256 -Path $src) "Source untouched for LogPath alias '$alias'"
+
+			$rDst = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", $alias, "-LogPath", $log)
+			Assert-True ($rDst.ExitCode -ne 0) "Expected non-zero exit for DestinationPath alias '$alias'"
+			Assert-Equal $srcHash (Get-Sha256 -Path $src) "Source untouched for DestinationPath alias '$alias'"
+		}
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: 8.3 short-name alias collision rejected (when 8.3 names enabled on temp volume)" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "Long Directory Name For Short Path"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$longSrc = Join-Path -Path $caseDir -ChildPath "Long Source Script Name.as"
+		$otherDst = Join-Path -Path $caseDir -ChildPath "OtherDest.as"
+		$log = Join-Path -Path $caseDir -ChildPath "ok.log"
+		[System.IO.File]::WriteAllText($longSrc, "// long filename source")
+		$srcHash = Get-Sha256 -Path $longSrc
+
+		$shortSrc = Get-ShortPathViaCmd -LongPath $longSrc
+		if ([string]::IsNullOrWhiteSpace($shortSrc) -or [System.StringComparer]::OrdinalIgnoreCase.Equals($shortSrc, $longSrc)) {
+			Skip-Test "8.3 short filenames are disabled on the temp volume"
+		}
+
+		$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $longSrc, "-DestinationPath", $otherDst, "-LogPath", $shortSrc)
+		Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit when LogPath is 8.3 short-name alias of SourcePath"
+		Assert-Equal $srcHash (Get-Sha256 -Path $longSrc) "Source untouched for 8.3 LogPath alias"
+
+		$rDst = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $longSrc, "-DestinationPath", $shortSrc, "-LogPath", $log)
+		Assert-True ($rDst.ExitCode -ne 0) "Expected non-zero exit when DestinationPath is 8.3 short-name alias of SourcePath"
+		Assert-Equal $srcHash (Get-Sha256 -Path $longSrc) "Source untouched for 8.3 DestinationPath alias"
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: Get-ComparablePath expands C:\PROGRA~1 short path prefix" {
+		if (-not (Test-Path -LiteralPath "C:\PROGRA~1" -PathType Container)) {
+			Skip-Test "C:\PROGRA~1 does not exist on this system"
+		}
+
+		$probeScript = @"
+`$ErrorActionPreference = 'Stop'
+`$tokens = `$null
+`$errors = `$null
+`$ast = [System.Management.Automation.Language.Parser]::ParseFile('$($script:InstallScript.Replace("'", "''"))', [ref]`$tokens, [ref]`$errors)
+`$funcs = `$ast.FindAll({ param(`$n) `$n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, `$false)
+foreach (`$f in `$funcs) {
+	if (`$f.Name -in @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Get-ComparablePath')) {
+		Invoke-Expression `$f.Extent.Text
+	}
+}
+`$expanded = Get-ComparablePath -Path 'C:\PROGRA~1\DAUM\PotPlayer\NonExistent\SubtitleTranslate - LM Studio.as'
+Write-Output `$expanded
+"@
+		$res = Invoke-PowerShellCommand -Command $probeScript
+		Assert-Equal 0 $res.ExitCode "Expected helper probe to exit 0. Output: $($res.Combined)"
+		$expanded = $res.StdOut.Trim()
+		$expected = "C:\Program Files\DAUM\PotPlayer\NonExistent\SubtitleTranslate - LM Studio.as"
+		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($expanded, $expected)) "Expected '$expected', got '$expanded'"
+	}
+
+	Invoke-Test "Install: non-.as destination rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "non-as"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$badDest = Join-Path -Path $caseDir -ChildPath "foo.txt"
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $badDest, "-LogPath", $logPath)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for .txt destination"
+		Assert-True (-not (Test-Path -LiteralPath $badDest -PathType Leaf)) "Non-.as destination must not be created"
+	}
+
+	Invoke-Test "Install: trailing slash and trailing slash+space on LogPath and DestinationPath rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "trailing-slash"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$goodDest = Join-Path -Path $caseDir -ChildPath "good.as"
+		$goodLog = Join-Path -Path $caseDir -ChildPath "good.log"
+
+		$badLogs = @(
+			(Join-Path -Path $caseDir -ChildPath "bad.log\"),
+			(Join-Path -Path $caseDir -ChildPath "bad.log/ ")
+		)
+		foreach ($bl in $badLogs) {
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $bl)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for trailing-slash LogPath '$bl'"
+			Assert-True (-not (Test-Path -LiteralPath $goodDest -PathType Leaf)) "Destination must not be created for invalid LogPath '$bl'"
+		}
+
+		$badDests = @(
+			(Join-Path -Path $caseDir -ChildPath "bad.as\"),
+			(Join-Path -Path $caseDir -ChildPath "bad.as/ ")
+		)
+		foreach ($bd in $badDests) {
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $bd, "-LogPath", $goodLog)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for trailing-slash DestinationPath '$bd'"
+		}
+	}
+
+	Invoke-Test "Install: non-FileSystem PSDrive paths rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "non-fs-drive"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+		$goodDest = Join-Path -Path $caseDir -ChildPath "good.as"
+
+		foreach ($p in @("HKCU:\Software\test.as", "Env:\test.as")) {
+			$rDest = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $p, "-LogPath", $logPath)
+			Assert-True ($rDest.ExitCode -ne 0) "Expected non-zero exit for DestinationPath '$p'"
+
+			$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $p)
+			Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit for LogPath '$p'"
+		}
+	}
+
+	Invoke-Test "Install: UNC paths rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "unc"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+		$goodDest = Join-Path -Path $caseDir -ChildPath "good.as"
+
+		foreach ($u in @("\\server\share\file.as", "//server/share/file.as")) {
+			$rDest = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $u, "-LogPath", $logPath)
+			Assert-True ($rDest.ExitCode -ne 0) "Expected non-zero exit for UNC DestinationPath '$u'"
+
+			$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $u)
+			Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit for UNC LogPath '$u'"
+		}
+	}
+
+	Invoke-Test "Install: wildcards, NTFS ADS, and reserved device names rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "syntax-reject"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+		$goodDest = Join-Path -Path $caseDir -ChildPath "good.as"
+
+		$badDests = @(
+			(Join-Path -Path $caseDir -ChildPath "test*.as"),
+			(Join-Path -Path $caseDir -ChildPath "test?.as"),
+			(Join-Path -Path $caseDir -ChildPath "test.as:ads"),
+			(Join-Path -Path $caseDir -ChildPath "CON.as")
+		)
+		foreach ($bd in $badDests) {
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $bd, "-LogPath", $logPath)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for DestinationPath '$bd'"
+		}
+
+		$badLogs = @(
+			(Join-Path -Path $caseDir -ChildPath "NUL.log"),
+			(Join-Path -Path $caseDir -ChildPath "log*.log"),
+			(Join-Path -Path $caseDir -ChildPath "log.log:ads")
+		)
+		foreach ($bl in $badLogs) {
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $bl)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for LogPath '$bl'"
+		}
+		Assert-True (-not (Test-Path -LiteralPath $goodDest -PathType Leaf)) "Good destination must not be created when LogPath is rejected"
+	}
+
+	Invoke-Test "Install: junction reparse point as LogPath parent and DestinationPath parent rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "junctions"
+		$targetDir = Join-Path -Path $caseDir -ChildPath "target"
+		$juncDir = Join-Path -Path $caseDir -ChildPath "junc"
+		$normalDir = Join-Path -Path $caseDir -ChildPath "normal"
+		[System.IO.Directory]::CreateDirectory($targetDir) | Out-Null
+		[System.IO.Directory]::CreateDirectory($normalDir) | Out-Null
+		New-Item -ItemType Junction -Path $juncDir -Target $targetDir | Out-Null
+
+		$destInNormal = Join-Path -Path $normalDir -ChildPath "sub.as"
+		$logInJunc = Join-Path -Path $juncDir -ChildPath "install.log"
+		$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destInNormal, "-LogPath", $logInJunc)
+		Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit when LogPath parent is a junction"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($targetDir).Length) "Junction target dir must remain untouched (LogPath parent)"
+		Assert-True (-not (Test-Path -LiteralPath $destInNormal -PathType Leaf)) "Destination must not be written when LogPath parent is a junction"
+
+		$destInJunc = Join-Path -Path $juncDir -ChildPath "sub.as"
+		$logInNormal = Join-Path -Path $normalDir -ChildPath "install.log"
+		$rDest = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destInJunc, "-LogPath", $logInNormal)
+		Assert-True ($rDest.ExitCode -ne 0) "Expected non-zero exit when DestinationPath parent is a junction"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($targetDir).Length) "Junction target dir must remain untouched (DestinationPath parent)"
+	}
+
+	Invoke-Test "Install: file symlink at DestinationPath and LogPath rejected (if permitted)" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "file-symlinks"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$targetDest = Join-Path -Path $caseDir -ChildPath "real-dest.as"
+		$targetLog = Join-Path -Path $caseDir -ChildPath "real-log.log"
+		[System.IO.File]::WriteAllText($targetDest, "// real dest")
+		[System.IO.File]::WriteAllText($targetLog, "real log")
+		$destHash = Get-Sha256 -Path $targetDest
+		$logHash = Get-Sha256 -Path $targetLog
+
+		$symDest = Join-Path -Path $caseDir -ChildPath "sym-dest.as"
+		$symLog = Join-Path -Path $caseDir -ChildPath "sym-log.log"
+		if (-not (Try-CreateFileSymlink -LinkPath $symDest -TargetPath $targetDest)) {
+			Skip-Test "File symlink creation not permitted for current user/session"
+		}
+		[void](Try-CreateFileSymlink -LinkPath $symLog -TargetPath $targetLog)
+
+		$normalLog = Join-Path -Path $caseDir -ChildPath "normal.log"
+		$r1 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $symDest, "-LogPath", $normalLog)
+		Assert-True ($r1.ExitCode -ne 0) "Expected non-zero exit when DestinationPath is a file symlink"
+		Assert-Equal $destHash (Get-Sha256 -Path $targetDest) "Destination symlink target must remain untouched"
+
+		$normalDest = Join-Path -Path $caseDir -ChildPath "normal.as"
+		$r2 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $normalDest, "-LogPath", $symLog)
+		Assert-True ($r2.ExitCode -ne 0) "Expected non-zero exit when LogPath is a file symlink"
+		Assert-Equal $logHash (Get-Sha256 -Path $targetLog) "Log symlink target must remain untouched"
+	}
+
+	Invoke-Test "Install: existing ReadOnly LogPath preserves log, emits warning, and install still succeeds" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "readonly-log"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$destPath = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "readonly.log"
+		[System.IO.File]::WriteAllText($logPath, "immutable readonly log content")
+		$origLogHash = Get-Sha256 -Path $logPath
+		[System.IO.File]::SetAttributes($logPath, [System.IO.FileAttributes]::ReadOnly)
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-Equal 0 $res.ExitCode "Expected exit 0 even when LogPath is ReadOnly. Output: $($res.Combined)"
+		Assert-True (Test-Path -LiteralPath $destPath -PathType Leaf) "Destination file must be installed"
+		Assert-Equal $sampleSourceHash (Get-Sha256 -Path $destPath) "Installed destination SHA-256 must match source"
+		Assert-Equal $origLogHash (Get-Sha256 -Path $logPath) "ReadOnly log content must remain untouched"
+		Assert-True ($res.Combined -match "Failed to write install log") "Expected warning message when failing to write ReadOnly log. Output: $($res.Combined)"
+		Assert-True ($res.Combined -match "Refusing to overwrite protected log file") "Expected protected log warning detail. Output: $($res.Combined)"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: non-existent destination directory rejected and never auto-created" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "missing-dest-dir"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$missingDir = Join-Path -Path $caseDir -ChildPath "does-not-exist"
+		$destPath = Join-Path -Path $missingDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "install.log"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when destination directory does not exist"
+		Assert-True (-not (Test-Path -LiteralPath $missingDir)) "Non-existent destination directory must never be auto-created"
+	}
+
+	Invoke-Test "Global: no stray temp files anywhere in sandbox and repo artifacts untouched" {
+		$stack = New-Object System.Collections.Generic.Stack[string]
+		$stack.Push($tempRoot)
+		while ($stack.Count -gt 0) {
+			$cur = $stack.Pop()
+			foreach ($f in [System.IO.Directory]::GetFiles($cur)) {
+				$name = [System.IO.Path]::GetFileName($f)
+				if ($name -like "*.tmp-codex-*" -or $name -like "*.tmp-*.zip") {
+					throw "Stray temp file found: $f"
+				}
+			}
+			foreach ($d in [System.IO.Directory]::GetDirectories($cur)) {
+				$attrs = [System.IO.File]::GetAttributes($d)
+				if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+					$stack.Push($d)
+				}
+			}
+		}
+
+		$repoSnapshotAfter = Get-RepoArtifactSnapshot
+		Assert-Equal $repoSnapshotBefore.RepoLogExists $repoSnapshotAfter.RepoLogExists "Repo install_lmstudio_translator.log existence changed"
+		Assert-Equal $repoSnapshotBefore.RepoLogHash $repoSnapshotAfter.RepoLogHash "Repo install_lmstudio_translator.log hash changed"
+		Assert-Equal $repoSnapshotBefore.DistZipExists $repoSnapshotAfter.DistZipExists "Repo dist zip existence changed"
+		Assert-Equal $repoSnapshotBefore.DistZipHash $repoSnapshotAfter.DistZipHash "Repo dist zip hash changed"
+	}
+}
+finally {
+	Remove-ReparseOrDirectorySafe -Path $tempRoot
+}
+
+Write-Host ""
+Write-Host "Summary: Passed=$($script:PassCount), Failed=$($script:FailCount), Skipped=$($script:SkipCount)"
+if ($script:FailCount -gt 0) {
+	Write-Host "Failures:"
+	foreach ($f in $script:Failures) {
+		Write-Host "  - $f"
+	}
+	exit 1
+}
+
+exit 0
