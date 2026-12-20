@@ -32,6 +32,8 @@ jobs:
 
       - name: Verify AngelScript plugin
         shell: powershell
+        env:
+          PYTHONUTF8: "1"
         run: |
           python -B tests/verify_angelscript.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -39,21 +41,29 @@ jobs:
       - name: Verify PowerShell scripts
         shell: powershell
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/verify_powershell.ps1
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/verify_powershell.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and verify release archive
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File build_release.ps1
+          $smokeDir = Join-Path -Path $env:RUNNER_TEMP -ChildPath "release-smoke"
+          if (Test-Path -LiteralPath $smokeDir) {
+            Remove-Item -LiteralPath $smokeDir -Recurse -Force
+          }
+
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File build_release.ps1 -OutputDir $smokeDir
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $zipPath = "dist\potplayer-lmstudio-translate.zip"
-          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
-            Write-Error "Expected release archive not found: $zipPath"
+          $smokeItems = @(Get-ChildItem -LiteralPath $smokeDir -Force)
+          if ($smokeItems.Count -ne 1 -or $smokeItems[0].PSIsContainer -or $smokeItems[0].Name -cne "potplayer-lmstudio-translate.zip") {
+            $itemList = ($smokeItems | ForEach-Object { $_.Name }) -join ", "
+            Write-Error "Expected only 'potplayer-lmstudio-translate.zip' in '$smokeDir', found ($($smokeItems.Count)): $itemList"
             exit 1
           }
+
+          $zipPath = $smokeItems[0].FullName
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $expected = @(
@@ -64,27 +74,48 @@ jobs:
             "install_lmstudio_translator.ps1"
           )
 
-          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          $sha256 = [System.Security.Cryptography.SHA256]::Create()
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
           try {
             $actual = [string[]]@($archive.Entries | ForEach-Object { $_.FullName })
+            [System.Array]::Sort($actual, [System.StringComparer]::Ordinal)
+            [System.Array]::Sort($expected, [System.StringComparer]::Ordinal)
+
+            if ($actual.Length -ne $expected.Length) {
+              Write-Error "Archive entry count mismatch: expected $($expected.Length), got $($actual.Length) ($($actual -join ', '))"
+              exit 1
+            }
+
+            for ($i = 0; $i -lt $expected.Length; $i++) {
+              if ($actual[$i] -cne $expected[$i]) {
+                Write-Error "Archive entry mismatch at index ${i}: expected '$($expected[$i])', got '$($actual[$i])'"
+                exit 1
+              }
+            }
+
+            foreach ($entry in $archive.Entries) {
+              $sourceFile = Join-Path -Path (Get-Location).ProviderPath -ChildPath $entry.FullName
+              if (-not (Test-Path -LiteralPath $sourceFile -PathType Leaf)) {
+                Write-Error "Expected repository source file not found: $sourceFile"
+                exit 1
+              }
+              $expectedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $sourceFile).Hash
+              $stream = $entry.Open()
+              try {
+                $entryHash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+              }
+              finally {
+                $stream.Dispose()
+              }
+              if ($entryHash -ine $expectedHash) {
+                Write-Error "Archive entry SHA-256 mismatch for '$($entry.FullName)': expected $expectedHash, got $entryHash"
+                exit 1
+              }
+            }
           }
           finally {
             $archive.Dispose()
+            $sha256.Dispose()
           }
 
-          [System.Array]::Sort($actual, [System.StringComparer]::Ordinal)
-          [System.Array]::Sort($expected, [System.StringComparer]::Ordinal)
-
-          if ($actual.Length -ne $expected.Length) {
-            Write-Error "Archive entry count mismatch: expected $($expected.Length), got $($actual.Length) ($($actual -join ', '))"
-            exit 1
-          }
-
-          for ($i = 0; $i -lt $expected.Length; $i++) {
-            if ($actual[$i] -cne $expected[$i]) {
-              Write-Error "Archive entry mismatch at index ${i}: expected '$($expected[$i])', got '$($actual[$i])'"
-              exit 1
-            }
-          }
-
-          Write-Host "Verified $($actual.Length) archive entries: $($actual -join ', ')"
+          Write-Host "Verified $($actual.Length) archive entries and SHA-256 digests: $($actual -join ', ')"

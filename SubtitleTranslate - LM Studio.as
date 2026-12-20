@@ -549,7 +549,7 @@ bool TryParseStrictJsonNumber(string text, double &out value)
 	return true;
 }
 
-string SanitizeJsonNumber(string raw, string fallback, double minVal, double maxVal)
+string SanitizeJsonNumber(string raw, string fallback, double minVal, double maxVal, bool exclusiveMin = false)
 {
 	string s = raw;
 	s.Trim();
@@ -558,7 +558,7 @@ string SanitizeJsonNumber(string raw, string fallback, double minVal, double max
 
 	double val = 0.0;
 	if (!TryParseStrictJsonNumber(s, val)) return fallback;
-	if (val < minVal || val > maxVal) return fallback;
+	if ((exclusiveMin ? (val <= minVal) : (val < minVal)) || val > maxVal) return fallback;
 	if (val == 0.0) return "0";
 	return s;
 }
@@ -573,12 +573,12 @@ string SanitizeJsonPositiveInt(string raw, string fallback, int minVal, int maxV
 	return s;
 }
 
-string AppendOptionalJsonNumber(string key, string raw, string fallback, double minVal, double maxVal)
+string AppendOptionalJsonNumber(string key, string raw, string fallback, double minVal, double maxVal, bool exclusiveMin = false)
 {
 	string s = raw;
 	s.Trim();
 	if (s.empty()) return "";
-	return "\"" + key + "\": " + SanitizeJsonNumber(s, fallback, minVal, maxVal) + ",";
+	return "\"" + key + "\": " + SanitizeJsonNumber(s, fallback, minVal, maxVal, exclusiveMin) + ",";
 }
 
 string AppendOptionalJsonPositiveInt(string key, string raw, string fallback, int minVal, int maxVal)
@@ -924,12 +924,16 @@ string GetEffectiveModel()
 
 bool IsRedactionBoundary(string ch)
 {
-	return ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "'" || ch == ";" || ch == "," || ch == "&" || ch == "?" || ch == "(" || ch == "[" || ch == "{" || ch == "<" || ch == "=" || ch == ":" || ch == "/" || ch == "\\" || ch == "_";
+	if (ch.length() != 1) return false;
+	string chars = " \t\r\n\"';,&?([{<=:/\\_";
+	return chars.find(ch) >= 0;
 }
 
 bool IsSecretDelimiter(string ch)
 {
-	return ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "'" || ch == ";" || ch == "," || ch == "&" || ch == "#" || ch == ")" || ch == "]" || ch == "}" || ch == ">" || ch == "\\";
+	if (ch.length() != 1) return false;
+	string chars = " \t\r\n\"';,&#)]}>\\";
+	return chars.find(ch) >= 0;
 }
 
 bool IsAuthScheme(string tokenLower)
@@ -1017,8 +1021,6 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 {
 	if (text.empty() || prefixLower.empty()) return text;
 
-	string mask = "[REDACTED]";
-	string lower = ToAsciiLower(text);
 	int len = text.length();
 	int prefixLen = prefixLower.length();
 
@@ -1047,6 +1049,13 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		}
 	}
 
+	if (!sepChar.empty() && text.find(sepChar) < 0) return text;
+	if (!keyQuote.empty() && text.find(keyQuote) < 0) return text;
+
+	string mask = "[REDACTED]";
+	string lower = ToAsciiLower(text);
+	string quotedNeedle = keyQuote.empty() ? "" : (keyQuote + innerKey);
+
 	string outText = "";
 	int outPos = 0;
 	int pos = 0;
@@ -1063,25 +1072,16 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 
 		if (!keyQuote.empty())
 		{
-			int idx = lower.find(innerKey, pos);
-			if (idx < 0) break;
+			int qIdx = lower.find(quotedNeedle, pos);
+			if (qIdx < 0) break;
 
-			int openQuoteStart = -1;
+			int idx = qIdx + 1;
+			int openQuoteStart = qIdx;
 			bool escapedKeyQuote = false;
-			if (idx >= 2 && text.substr(idx - 2, 2) == "\\" + keyQuote)
+			if (qIdx >= 1 && text.substr(qIdx - 1, 1) == "\\")
 			{
-				openQuoteStart = idx - 2;
+				openQuoteStart = qIdx - 1;
 				escapedKeyQuote = true;
-			}
-			else if (idx >= 1 && text.substr(idx - 1, 1) == keyQuote)
-			{
-				openQuoteStart = idx - 1;
-			}
-
-			if (openQuoteStart < 0)
-			{
-				pos = idx + innerKey.length();
-				continue;
 			}
 
 			if (requireBoundary && openQuoteStart > 0 && !IsRedactionBoundary(text.substr(openQuoteStart - 1, 1)))
@@ -1404,12 +1404,12 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		{
 			while (valueEnd < len)
 			{
-				if (valueEnd + mask.length() <= len && text.substr(valueEnd, mask.length()) == mask)
+				string ch = text.substr(valueEnd, 1);
+				if (ch == "[" && valueEnd + mask.length() <= len && text.substr(valueEnd, mask.length()) == mask)
 				{
 					valueEnd += mask.length();
 					continue;
 				}
-				string ch = text.substr(valueEnd, 1);
 				if (IsSecretDelimiter(ch)) break;
 				valueEnd++;
 			}
@@ -1438,7 +1438,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 
 bool IsUrlAuthorityEnd(string ch)
 {
-	return ch == "/" || ch == "?" || ch == "#" || ch == "\\" || ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "'" || ch == "<" || ch == ">" || ch == "{" || ch == "}" || ch == "]" || IsControlChar(ch);
+	return ch == "/" || ch == "?" || ch == "#" || ch == "\\" || ch == " " || ch == "\t" || ch == "\r" || ch == "\n" || ch == "\"" || ch == "<" || ch == ">" || ch == "{" || ch == "}" || ch == "]" || IsControlChar(ch);
 }
 
 string RedactUrlUserInfo(string text)
@@ -1577,8 +1577,6 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "set-cookie:", true, false, true);
 	message = RedactAfterPrefix(message, "\"set-cookie\":", true, false, true);
 	message = RedactAfterPrefix(message, "'set-cookie':", true, false, true);
-	message = RedactAfterPrefix(message, "bearer ", true, false);
-	message = RedactAfterPrefix(message, "bearer\t", true, false);
 	message = RedactAfterPrefix(message, "x-api-key:", true, false);
 	message = RedactAfterPrefix(message, "\"x-api-key\":", true, false);
 	message = RedactAfterPrefix(message, "'x-api-key':", true, false);
@@ -1619,19 +1617,49 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "\"passwd\":", true, false);
 	message = RedactAfterPrefix(message, "'passwd':", true, false);
 	message = RedactAfterPrefix(message, "x-api-key=", true, false);
+	message = RedactAfterPrefix(message, "\"x-api-key\"=", true, false);
+	message = RedactAfterPrefix(message, "'x-api-key'=", true, false);
 	message = RedactAfterPrefix(message, "x-auth-token=", true, false);
+	message = RedactAfterPrefix(message, "\"x-auth-token\"=", true, false);
+	message = RedactAfterPrefix(message, "'x-auth-token'=", true, false);
 	message = RedactAfterPrefix(message, "api_key=", true, false);
+	message = RedactAfterPrefix(message, "\"api_key\"=", true, false);
+	message = RedactAfterPrefix(message, "'api_key'=", true, false);
 	message = RedactAfterPrefix(message, "apikey=", true, false);
+	message = RedactAfterPrefix(message, "\"apikey\"=", true, false);
+	message = RedactAfterPrefix(message, "'apikey'=", true, false);
 	message = RedactAfterPrefix(message, "api-key=", true, false);
+	message = RedactAfterPrefix(message, "\"api-key\"=", true, false);
+	message = RedactAfterPrefix(message, "'api-key'=", true, false);
 	message = RedactAfterPrefix(message, "access_token=", true, false);
+	message = RedactAfterPrefix(message, "\"access_token\"=", true, false);
+	message = RedactAfterPrefix(message, "'access_token'=", true, false);
 	message = RedactAfterPrefix(message, "auth_token=", true, false);
+	message = RedactAfterPrefix(message, "\"auth_token\"=", true, false);
+	message = RedactAfterPrefix(message, "'auth_token'=", true, false);
 	message = RedactAfterPrefix(message, "refresh_token=", true, false);
+	message = RedactAfterPrefix(message, "\"refresh_token\"=", true, false);
+	message = RedactAfterPrefix(message, "'refresh_token'=", true, false);
 	message = RedactAfterPrefix(message, "client_secret=", true, false);
+	message = RedactAfterPrefix(message, "\"client_secret\"=", true, false);
+	message = RedactAfterPrefix(message, "'client_secret'=", true, false);
 	message = RedactAfterPrefix(message, "token=", true, false);
+	message = RedactAfterPrefix(message, "\"token\"=", true, false);
+	message = RedactAfterPrefix(message, "'token'=", true, false);
 	message = RedactAfterPrefix(message, "key=", true, false);
+	message = RedactAfterPrefix(message, "\"key\"=", true, false);
+	message = RedactAfterPrefix(message, "'key'=", true, false);
 	message = RedactAfterPrefix(message, "secret=", true, false);
+	message = RedactAfterPrefix(message, "\"secret\"=", true, false);
+	message = RedactAfterPrefix(message, "'secret'=", true, false);
 	message = RedactAfterPrefix(message, "password=", true, false);
+	message = RedactAfterPrefix(message, "\"password\"=", true, false);
+	message = RedactAfterPrefix(message, "'password'=", true, false);
 	message = RedactAfterPrefix(message, "passwd=", true, false);
+	message = RedactAfterPrefix(message, "\"passwd\"=", true, false);
+	message = RedactAfterPrefix(message, "'passwd'=", true, false);
+	message = RedactAfterPrefix(message, "bearer ", true, false);
+	message = RedactAfterPrefix(message, "bearer\t", true, false);
 	return message;
 }
 
@@ -1741,6 +1769,17 @@ bool IsHtmlTagNameChar(string ch)
 	return chars.find(ch) >= 0;
 }
 
+bool IsSupportedSubtitleHtmlTag(string tagLower)
+{
+	return tagLower == "b" || tagLower == "i" || tagLower == "u" || tagLower == "s" ||
+		tagLower == "font" || tagLower == "br" || tagLower == "ruby" || tagLower == "rt" ||
+		tagLower == "rp" || tagLower == "span" || tagLower == "sub" || tagLower == "sup" ||
+		tagLower == "em" || tagLower == "strong" || tagLower == "small" || tagLower == "big" ||
+		tagLower == "p" || tagLower == "div" || tagLower == "hr" || tagLower == "mark" ||
+		tagLower == "del" || tagLower == "ins" || tagLower == "c" || tagLower == "v" ||
+		tagLower == "lang" || tagLower == "a";
+}
+
 int FindHtmlTagEnd(string text, int start)
 {
 	int len = text.length();
@@ -1759,6 +1798,7 @@ int FindHtmlTagEnd(string text, int start)
 		if (i >= limit) return -1;
 	}
 
+	int nameStart = i;
 	if (!IsAsciiLetter(text.substr(i, 1))) return -1;
 	i++;
 
@@ -1768,6 +1808,11 @@ int FindHtmlTagEnd(string text, int start)
 	}
 
 	if (i >= limit) return -1;
+
+	string rawName = text.substr(nameStart, i - nameStart);
+	int dotIdx = rawName.find(".");
+	string baseName = ToAsciiLower(dotIdx >= 0 ? rawName.substr(0, dotIdx) : rawName);
+	if (!IsSupportedSubtitleHtmlTag(baseName)) return -1;
 
 	string sep = text.substr(i, 1);
 	if (sep == ">") return i;
@@ -1792,8 +1837,10 @@ int FindHtmlTagEnd(string text, int start)
 
 	if (sep != " " && sep != "\t") return -1;
 
+	int attrStart = i;
 	string quote = "";
 	string prevNonSpace = "";
+	bool hasEqualsOutsideQuotes = false;
 	while (i < limit)
 	{
 		string ch = text.substr(i, 1);
@@ -1806,8 +1853,14 @@ int FindHtmlTagEnd(string text, int start)
 		else
 		{
 			if (ch == "\"" || (ch == "'" && prevNonSpace == "=")) quote = ch;
+			else if (ch == "=") hasEqualsOutsideQuotes = true;
 			else if (ch == "<") return -1;
-			else if (ch == ">") return i;
+			else if (ch == ">")
+			{
+				bool endsSelfClosing = (i > attrStart && text.substr(i - 1, 1) == "/");
+				if (baseName == "v" || baseName == "lang" || hasEqualsOutsideQuotes || endsSelfClosing) return i;
+				return -1;
+			}
 		}
 
 		if (ch != " " && ch != "\t") prevNonSpace = ch;
@@ -1833,30 +1886,98 @@ int FindAssTagEnd(string text, int start)
 	return -1;
 }
 
+bool IsWindowsPathToken(string text, int slashPos)
+{
+	int len = text.length();
+	if (slashPos < 0 || slashPos >= len) return false;
+	if (slashPos > 0 && text.substr(slashPos - 1, 1) == "\\") return true;
+
+	int tokStart = slashPos;
+	while (tokStart > 0)
+	{
+		string ch = text.substr(tokStart - 1, 1);
+		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break;
+		tokStart--;
+	}
+	int tokEnd = slashPos;
+	while (tokEnd < len)
+	{
+		string ch = text.substr(tokEnd, 1);
+		if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break;
+		tokEnd++;
+	}
+
+	string tok = text.substr(tokStart, tokEnd - tokStart);
+	int start = 0;
+	int tLen = tok.length();
+	while (start < tLen)
+	{
+		string ch = tok.substr(start, 1);
+		if (ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<") start++;
+		else break;
+	}
+	int rem = tLen - start;
+	if (rem >= 2 && tok.substr(start, 2) == "\\\\") return true;
+	if (rem >= 3 && IsAsciiLetter(tok.substr(start, 1)) && tok.substr(start + 1, 2) == ":\\") return true;
+	return false;
+}
+
+int FindAssEscapeStart(string text, int pos, bool hasAssOverride)
+{
+	int len = text.length();
+	int searchPos = pos;
+
+	while (searchPos + 1 < len)
+	{
+		int bs = text.find("\\", searchPos);
+		if (bs < 0 || bs + 1 >= len) return -1;
+
+		string nextCh = text.substr(bs + 1, 1);
+		bool isMatch = hasAssOverride ? (nextCh == "N" || nextCh == "n" || nextCh == "h") : (nextCh == "N");
+
+		if (isMatch)
+		{
+			if (hasAssOverride || !IsWindowsPathToken(text, bs)) return bs;
+		}
+
+		searchPos = bs + 1;
+	}
+
+	return -1;
+}
+
 string ProtectMarkup(string text, array<string> &inout protectedTokens, array<string> &inout protectedParts)
 {
 	if (!ProtectSubtitleMarkup) return text;
 
 	string ret = "";
 	int pos = 0;
+	int len = text.length();
 	int tokenCursor = 0;
+	bool hasAssOverride = text.find("{\\") >= 0;
 
-	while (pos < text.length())
+	while (pos < len)
 	{
 		int htmlStart = text.find("<", pos);
 		int assStart = text.find("{\\", pos);
+		int assEscStart = FindAssEscapeStart(text, pos, hasAssOverride);
 		int start = -1;
-		bool isHtml = false;
+		int kind = 0;
 
-		if (htmlStart >= 0 && (assStart < 0 || htmlStart < assStart))
+		if (htmlStart >= 0)
 		{
 			start = htmlStart;
-			isHtml = true;
+			kind = 1;
 		}
-		else if (assStart >= 0)
+		if (assStart >= 0 && (start < 0 || assStart < start))
 		{
 			start = assStart;
-			isHtml = false;
+			kind = 2;
+		}
+		if (assEscStart >= 0 && (start < 0 || assEscStart < start))
+		{
+			start = assEscStart;
+			kind = 3;
 		}
 
 		if (start < 0)
@@ -1865,10 +1986,14 @@ string ProtectMarkup(string text, array<string> &inout protectedTokens, array<st
 			break;
 		}
 
-		int end = isHtml ? FindHtmlTagEnd(text, start) : FindAssTagEnd(text, start);
+		int end = -1;
+		if (kind == 1) end = FindHtmlTagEnd(text, start);
+		else if (kind == 2) end = FindAssTagEnd(text, start);
+		else end = start + 1;
+
 		if (end < 0)
 		{
-			int skipLen = isHtml ? 1 : 2;
+			int skipLen = (kind == 2) ? 2 : 1;
 			ret += text.substr(pos, start - pos + skipLen);
 			pos = start + skipLen;
 			continue;
@@ -1921,16 +2046,63 @@ bool MissingProtectedToken(string text, array<string> &in protectedTokens)
 	return false;
 }
 
-bool HasInvalidProtectedTokens(string text, array<string> &in protectedTokens)
+bool HasInvalidProtectedTokens(string text, array<string> &in protectedTokens, array<string> &in protectedParts)
 {
 	if (!ProtectSubtitleMarkup) return false;
 
-	for (int i = 0, len = protectedTokens.size(); i < len; i++)
+	int textLen = text.length();
+	int tokCount = protectedTokens.size();
+	array<int> tokenPositions;
+	for (int i = 0; i < tokCount; i++)
 	{
 		string token = protectedTokens[i];
 		int firstPos = text.find(token, 0);
 		if (firstPos < 0) return true;
-		if (text.find(token, firstPos + token.length()) >= 0) return true;
+		int nextSearch = firstPos + token.length();
+		if (nextSearch < textLen && text.find(token, nextSearch) >= 0) return true;
+		tokenPositions.insertLast(firstPos);
+	}
+
+	array<string> openTagNames;
+	array<int> openTagIndices;
+	int partCount = protectedParts.size();
+	for (int i = 0; i < partCount && i < tokCount; i++)
+	{
+		string part = protectedParts[i];
+		int pLen = part.length();
+		if (pLen < 3 || part.substr(0, 1) != "<" || part.substr(pLen - 1, 1) != ">") continue;
+		if (part.substr(pLen - 2, 2) == "/>") continue;
+
+		bool isClosing = part.substr(1, 1) == "/";
+		int nameStart = isClosing ? 2 : 1;
+		int idx = nameStart;
+		while (idx < pLen && IsHtmlTagNameChar(part.substr(idx, 1))) idx++;
+		if (idx <= nameStart) continue;
+
+		string rawName = part.substr(nameStart, idx - nameStart);
+		int dotIdx = rawName.find(".");
+		string baseName = ToAsciiLower(dotIdx >= 0 ? rawName.substr(0, dotIdx) : rawName);
+		if (baseName == "br" || baseName == "hr") continue;
+
+		if (!isClosing)
+		{
+			openTagNames.insertLast(baseName);
+			openTagIndices.insertLast(i);
+		}
+		else
+		{
+			for (int k = openTagNames.size() - 1; k >= 0; k--)
+			{
+				if (openTagNames[k] == baseName)
+				{
+					int openIdx = openTagIndices[k];
+					if (tokenPositions[openIdx] >= tokenPositions[i]) return true;
+					openTagNames.removeAt(k);
+					openTagIndices.removeAt(k);
+					break;
+				}
+			}
+		}
 	}
 
 	return false;
@@ -1949,12 +2121,34 @@ bool HasUnexpectedProtectedToken(string text, string originalText, array<string>
 {
 	if (!ProtectSubtitleMarkup) return false;
 
-	for (int i = 0, len = ProtectionTokens.size(); i < len; i++)
+	string lowerText = ToAsciiLower(text);
+	string lowerOrig = ToAsciiLower(originalText);
+	int scanPos = 0;
+	int lowerLen = lowerText.length();
+
+	while (scanPos < lowerLen)
 	{
-		string token = ProtectionTokens[i];
-		if (text.find(token) >= 0 && !IsProtectedToken(token, protectedTokens) && originalText.find(token) < 0)
+		int found = lowerText.find("__pot_tag_", scanPos);
+		if (found < 0) break;
+
+		int endIdx = found + 10;
+		while (endIdx < lowerLen && IsAsciiAlphaNum(lowerText.substr(endIdx, 1))) endIdx++;
+
+		if (endIdx > found + 10 && endIdx + 2 <= lowerLen && lowerText.substr(endIdx, 2) == "__")
 		{
-			return true;
+			int tokLen = endIdx + 2 - found;
+			string rawCandidate = text.substr(found, tokLen);
+			string lowerCandidate = lowerText.substr(found, tokLen);
+
+			if (!IsProtectedToken(rawCandidate, protectedTokens) && lowerOrig.find(lowerCandidate) < 0)
+			{
+				return true;
+			}
+			scanPos = endIdx + 2;
+		}
+		else
+		{
+			scanPos = found + 9;
 		}
 	}
 
@@ -2382,7 +2576,32 @@ string BuildSendHeader()
 	return headers;
 }
 
-string getChoiceContent(JsonValue root)
+string getChoiceDeltaContent(JsonValue root)
+{
+	if (root.isObject())
+	{
+		JsonValue choices = root["choices"];
+		if (choices.isArray())
+		{
+			for (int i = 0, len = choices.size(); i < len; i++)
+			{
+				JsonValue choice = choices[i];
+				if (!choice.isObject()) continue;
+
+				JsonValue delta = choice["delta"];
+				if (delta.isObject())
+				{
+					string deltaContent = ExtractContentValue(delta["content"]);
+					if (!deltaContent.empty()) return deltaContent;
+				}
+			}
+		}
+	}
+
+	return "";
+}
+
+string getChoiceMessageContent(JsonValue root)
 {
 	if (root.isObject())
 	{
@@ -2407,15 +2626,23 @@ string getChoiceContent(JsonValue root)
 					string textVal = text.asString();
 					if (!textVal.empty()) return textVal;
 				}
-
-				JsonValue delta = choice["delta"];
-				if (delta.isObject())
-				{
-					string deltaContent = ExtractContentValue(delta["content"]);
-					if (!deltaContent.empty()) return deltaContent;
-				}
 			}
-			return "";
+		}
+	}
+
+	return "";
+}
+
+string getChoiceContent(JsonValue root)
+{
+	if (root.isObject())
+	{
+		JsonValue choices = root["choices"];
+		if (choices.isArray())
+		{
+			string msgContent = getChoiceMessageContent(root);
+			if (!msgContent.empty()) return msgContent;
+			return getChoiceDeltaContent(root);
 		}
 	}
 
@@ -2441,6 +2668,9 @@ string ExtractErrorObjectMessage(JsonValue errNode)
 		string detail = ExtractNonEmptyJsonString(errNode["detail"]);
 		if (!detail.empty()) return detail;
 
+		string msgStr = ExtractNonEmptyJsonString(errNode["msg"]);
+		if (!msgStr.empty()) return msgStr;
+
 		JsonValue metadata = errNode["metadata"];
 		if (metadata.isObject())
 		{
@@ -2451,7 +2681,8 @@ string ExtractErrorObjectMessage(JsonValue errNode)
 		JsonValue codeNode = errNode["code"];
 		string codeStr = ExtractNonEmptyJsonString(codeNode);
 		if (!codeStr.empty()) return codeStr;
-		if (codeNode.isIntegral()) return formatInt(codeNode.asInt());
+		if (codeNode.isInt()) return formatInt(codeNode.asInt());
+		else if (codeNode.isInt64()) return formatInt(codeNode.asInt64());
 
 		string typeStr = ExtractNonEmptyJsonString(errNode["type"]);
 		if (!typeStr.empty()) return typeStr;
@@ -2470,7 +2701,7 @@ string getErrorMessage(JsonValue root)
 		if (!rootErr.empty()) return rootErr;
 
 		JsonValue choices = root["choices"];
-		if (choices.isArray())
+		if (choices.isArray() && choices.size() > 0)
 		{
 			for (int i = 0, len = choices.size(); i < len; i++)
 			{
@@ -2486,18 +2717,17 @@ string getErrorMessage(JsonValue root)
 			string detail = ExtractNonEmptyJsonString(detailNode);
 			if (!detail.empty()) return detail;
 
-			if (detailNode.isArray() && detailNode.size() > 0)
+			if (detailNode.isObject())
 			{
-				JsonValue first = detailNode[0];
-				if (first.isObject())
+				string detailObjMsg = ExtractErrorObjectMessage(detailNode);
+				if (!detailObjMsg.empty()) return detailObjMsg;
+			}
+			else if (detailNode.isArray())
+			{
+				for (int i = 0, len = detailNode.size(); i < len; i++)
 				{
-					string firstMsg = ExtractNonEmptyJsonString(first["msg"]);
-					if (!firstMsg.empty()) return firstMsg;
-				}
-				else
-				{
-					string firstStr = ExtractNonEmptyJsonString(first);
-					if (!firstStr.empty()) return firstStr;
+					string itemMsg = ExtractErrorObjectMessage(detailNode[i]);
+					if (!itemMsg.empty()) return itemMsg;
 				}
 			}
 
@@ -2543,18 +2773,20 @@ string getFinishReason(JsonValue root)
 	return firstReason;
 }
 
-string BuildSystemPrompt(string langPrompt, bool retryMode)
+string BuildSystemPrompt(string langPrompt, bool retryMode, bool hasProtectedTokens = false)
 {
 	string prompt = langPrompt + " You are a professional subtitle translation engine. Translate only the visible subtitle text into the requested target language. Preserve the original meaning, tone, register, speaker personality, emotion, cultural nuance, humor, idioms, and scene context. Prefer natural, fluent target-language phrasing over literal word-for-word translation. Follow the grammar, punctuation, spacing, and writing conventions of the target language. Keep names, terms, numbers, symbols, and pre-existing non-source-language words unchanged when they should remain as-is. Preserve existing subtitle markup and control codes exactly, including HTML tags, font tags, bracketed effects, and ASS/SSA override blocks like {\\an8}; do not translate or rewrite tags and control codes. Preserve line breaks as much as possible. Never output URL-encoded tokens such as %20, %0A, %2C, %3F, or %5C; use normal spaces, punctuation, line breaks, and characters instead. Output only the translated subtitle text. Do not add explanations, comments, language labels, Markdown, wrapper quotes, or extra text. Do not censor the translation.";
 
-	if (ProtectSubtitleMarkup)
+	if (hasProtectedTokens)
 	{
 		prompt += " The source may contain placeholder tokens such as __POT_TAG_A__; copy every placeholder token exactly once without translating, removing, duplicating, or splitting it, keeping opening and closing placeholders paired around their corresponding translated phrase.";
 	}
 
 	if (retryMode)
 	{
-		prompt += " Retry with stricter formatting: return only the corrected translated subtitle text, preserve all placeholders exactly, and remove any explanatory prefix, Markdown, wrapper quote, or URL-encoded token.";
+		prompt += hasProtectedTokens
+			? " Retry with stricter formatting: return only the corrected translated subtitle text, preserve all placeholders exactly, and remove any explanatory prefix, Markdown, wrapper quote, or URL-encoded token."
+			: " Retry with stricter formatting: return only the corrected translated subtitle text, and remove any explanatory prefix, Markdown, wrapper quote, or URL-encoded token.";
 	}
 
 	return prompt;
@@ -2567,69 +2799,50 @@ string BuildPostBody(string systemPrompt, string userText)
 	string paramsStr = "";
 	paramsStr += AppendOptionalJsonNumber("temperature", RequestTemperature, "0.2", 0.0, 2.0);
 	paramsStr += AppendOptionalJsonPositiveInt("max_tokens", RequestMaxTokens, "4096", 1, 1000000);
-	paramsStr += AppendOptionalJsonNumber("top_p", RequestTopP, "0.9", 0.0, 1.0);
+	paramsStr += AppendOptionalJsonNumber("top_p", RequestTopP, "0.9", 0.0, 1.0, true);
 	paramsStr += AppendOptionalJsonNumber("frequency_penalty", RequestFrequencyPenalty, "0", -2.0, 2.0);
 	paramsStr += AppendOptionalJsonNumber("presence_penalty", RequestPresencePenalty, "0", -2.0, 2.0);
 	paramsStr += "\"stream\": false,";
 	return "{" + modelStr + paramsStr + "\"messages\": [{ \"role\": \"system\", \"content\": \"" + EscapeJson(systemPrompt) + "\" },{ \"role\": \"user\", \"content\": \"" + EscapeJson(userText) + "\" }]}";
 }
 
-bool TryParseSseResponse(string body, bool isHttpError, int status, string &out content, string &out errOut)
+bool FlushSseEvent(
+	string eventType,
+	string eventData,
+	bool isHttpError,
+	int status,
+	bool &inout parsedAnyChunk,
+	bool &inout sawDone,
+	string &inout lastFinishReason,
+	string &inout assembled,
+	string &out fatalErr)
 {
-	content = "";
-	errOut = "";
-
-	if (body.length() >= 3 && body.substr(0, 3) == "\xEF\xBB\xBF")
+	fatalErr = "";
+	string payload = eventData;
+	payload.Trim();
+	if (payload.empty()) return false;
+	if (payload == "[DONE]")
 	{
-		body = body.substr(3);
+		sawDone = true;
+		return false;
 	}
-	body.replace("\r\n", "\n");
-	body.replace("\r", "\n");
 
-	bool parsedAnyChunk = false;
-	string lastFinishReason = "";
-	string accumulated = "";
-
-	int pos = 0;
-	int len = body.length();
-	while (pos < len)
+	JsonReader reader;
+	JsonValue chunkRoot;
+	if (reader.parse(payload, chunkRoot) && chunkRoot.isObject())
 	{
-		int nl = body.find("\n", pos);
-		if (nl < 0) nl = len;
-		string line = body.substr(pos, nl - pos);
-		pos = nl + 1;
-
-		string probe = line;
-		probe.Trim();
-		if (probe.empty()) continue;
-		if (probe.substr(0, 1) == ":") continue;
-
-		string probeLower = ToAsciiLower(probe);
-		if (probeLower.find("data:") != 0)
-		{
-			if (probeLower.find("event:") == 0 || probeLower.find("id:") == 0 || probeLower.find("retry:") == 0)
-			{
-				continue;
-			}
-			if (!parsedAnyChunk) return false;
-			continue;
-		}
-
-		string payload = probe.length() > 5 ? probe.substr(5) : "";
-		payload.Trim();
-		if (payload.empty() || payload == "[DONE]") continue;
-
-		JsonReader chunkReader;
-		JsonValue chunkRoot;
-		if (!chunkReader.parse(payload, chunkRoot) || !chunkRoot.isObject()) continue;
-
 		parsedAnyChunk = true;
 
 		string chunkErr = getErrorMessage(chunkRoot);
 		if (!chunkErr.empty())
 		{
-			errOut = isHttpError ? ("HTTP " + formatInt(status) + " API error: " + chunkErr) : ("API error: " + chunkErr);
-			content = "";
+			fatalErr = RedactSecrets(isHttpError ? ("HTTP " + formatInt(status) + " API error: " + chunkErr) : ("API error: " + chunkErr));
+			return true;
+		}
+
+		if (eventType == "error")
+		{
+			fatalErr = RedactSecrets(isHttpError ? ("HTTP " + formatInt(status) + " API error: " + payload) : ("API error: " + payload));
 			return true;
 		}
 
@@ -2650,11 +2863,144 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 			}
 		}
 
-		string deltaText = getChoiceContent(chunkRoot);
-		if (!deltaText.empty()) accumulated += deltaText;
+		string deltaText = getChoiceDeltaContent(chunkRoot);
+		if (!deltaText.empty())
+		{
+			assembled += deltaText;
+		}
+		else
+		{
+			string msgText = getChoiceMessageContent(chunkRoot);
+			if (!msgText.empty()) assembled = msgText;
+		}
+		return false;
 	}
 
-	if (!parsedAnyChunk) return false;
+	if (eventType == "error")
+	{
+		fatalErr = RedactSecrets(isHttpError ? ("HTTP " + formatInt(status) + " API error: " + payload) : ("API error: " + payload));
+		return true;
+	}
+
+	return false;
+}
+
+bool TryParseSseResponse(string body, bool isHttpError, int status, string &out content, string &out errOut)
+{
+	content = "";
+	errOut = "";
+
+	if (body.length() >= 3 && body.substr(0, 3) == "\xEF\xBB\xBF")
+	{
+		body = body.substr(3);
+	}
+	body.replace("\r\n", "\n");
+	body.replace("\r", "\n");
+
+	string assembled = "";
+	string lastFinishReason = "";
+	bool parsedAnyChunk = false;
+	bool sawDone = false;
+	string eventType = "";
+	string eventData = "";
+	bool hasEventData = false;
+	string fatalErr = "";
+	JsonReader reader;
+
+	int pos = 0;
+	int len = body.length();
+	while (pos < len)
+	{
+		int nl = body.find("\n", pos);
+		string line = nl < 0 ? body.substr(pos) : body.substr(pos, nl - pos);
+		pos = nl < 0 ? len : nl + 1;
+
+		if (line.empty())
+		{
+			if (hasEventData)
+			{
+				if (FlushSseEvent(eventType, eventData, isHttpError, status, parsedAnyChunk, sawDone, lastFinishReason, assembled, fatalErr))
+				{
+					errOut = fatalErr;
+					return true;
+				}
+				eventData = "";
+				hasEventData = false;
+			}
+			eventType = "";
+			continue;
+		}
+
+		if (line.substr(0, 1) == ":") continue;
+
+		if (line.length() >= 6 && ToAsciiLower(line.substr(0, 6)) == "event:")
+		{
+			if (hasEventData)
+			{
+				string pending = eventData;
+				pending.Trim();
+				JsonValue probeRoot;
+				if (pending == "[DONE]" || (reader.parse(pending, probeRoot) && probeRoot.isObject()))
+				{
+					if (FlushSseEvent(eventType, eventData, isHttpError, status, parsedAnyChunk, sawDone, lastFinishReason, assembled, fatalErr))
+					{
+						errOut = fatalErr;
+						return true;
+					}
+					eventData = "";
+					hasEventData = false;
+				}
+			}
+
+			string ev = line.substr(6);
+			if (ev.length() > 0 && ev.substr(0, 1) == " ") ev = ev.substr(1);
+			ev.Trim();
+			eventType = ToAsciiLower(ev);
+			continue;
+		}
+
+		if (line.length() >= 5 && ToAsciiLower(line.substr(0, 5)) == "data:")
+		{
+			string piece = line.substr(5);
+			if (piece.length() > 0 && piece.substr(0, 1) == " ") piece = piece.substr(1);
+
+			if (hasEventData)
+			{
+				string pending = eventData;
+				pending.Trim();
+				JsonValue probeRoot;
+				if (pending == "[DONE]" || (reader.parse(pending, probeRoot) && probeRoot.isObject()))
+				{
+					if (FlushSseEvent(eventType, eventData, isHttpError, status, parsedAnyChunk, sawDone, lastFinishReason, assembled, fatalErr))
+					{
+						errOut = fatalErr;
+						return true;
+					}
+					eventData = "";
+					hasEventData = false;
+					eventType = "";
+				}
+			}
+
+			if (hasEventData) eventData += "\n" + piece;
+			else
+			{
+				eventData = piece;
+				hasEventData = true;
+			}
+		}
+	}
+
+	if (hasEventData)
+	{
+		if (FlushSseEvent(eventType, eventData, isHttpError, status, parsedAnyChunk, sawDone, lastFinishReason, assembled, fatalErr))
+		{
+			errOut = fatalErr;
+			return true;
+		}
+	}
+
+	if (!parsedAnyChunk && !sawDone) return false;
 
 	if (isHttpError)
 	{
@@ -2673,7 +3019,8 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 		return true;
 	}
 
-	content = accumulated;
+	content = assembled;
+	if (content.empty()) errOut = "No translation content in response.";
 	return true;
 }
 
@@ -2797,7 +3144,17 @@ string SendTranslationRequest(string baseUrl, string SendHeader, string systemPr
 	}
 	else
 	{
-		SetLastError("Could not parse JSON response.");
+		string trimmedBody = json;
+		trimmedBody.Trim();
+		if (trimmedBody.empty())
+		{
+			if (status <= 0) SetLastError("Empty HTTP response (request timed out or connection failed).");
+			else SetLastError("Empty HTTP response (status " + formatInt(status) + ").");
+		}
+		else
+		{
+			SetLastError("Could not parse JSON response.");
+		}
 	}
 
 	return ret;
@@ -2833,18 +3190,15 @@ string StripReasoningTag(string text, string openTagLower, string closeTagLower)
 			continue;
 		}
 
-		if (openIdx > pos)
-		{
-			outText += text.substr(pos, openIdx - pos);
-		}
-
 		int matchClose = lower.find(closeTagLower, openIdx + openLen);
 		if (matchClose >= 0)
 		{
+			if (openIdx > pos) outText += text.substr(pos, openIdx - pos);
 			pos = matchClose + closeLen;
 		}
 		else
 		{
+			outText += text.substr(pos);
 			break;
 		}
 	}
@@ -2852,41 +3206,272 @@ string StripReasoningTag(string text, string openTagLower, string closeTagLower)
 	return outText;
 }
 
-bool HasUnclosedReasoningTag(string lower, string openTagLower, string closeTagLower)
+string StripThinkingBlocks(string text)
 {
-	int len = lower.length();
-	int openLen = openTagLower.length();
-	int closeLen = closeTagLower.length();
+	if (text.empty()) return text;
+
+	string lower = ToAsciiLower(text);
+	int len = text.length();
+	string outText = "";
 	int pos = 0;
 
 	while (pos < len)
 	{
-		int openIdx = lower.find(openTagLower, pos);
-		if (openIdx < 0) return false;
+		int thinkOpen = lower.find("<think>", pos);
+		int thoughtOpen = lower.find("<thought>", pos);
 
-		int matchClose = lower.find(closeTagLower, openIdx + openLen);
-		if (matchClose < 0) return true;
-		pos = matchClose + closeLen;
+		int openIdx = -1;
+		int openLen = 0;
+		string closeTag = "";
+		int closeLen = 0;
+
+		if (thinkOpen >= 0)
+		{
+			openIdx = thinkOpen;
+			openLen = 7;
+			closeTag = "</think>";
+			closeLen = 8;
+		}
+		if (thoughtOpen >= 0 && (openIdx < 0 || thoughtOpen < openIdx))
+		{
+			openIdx = thoughtOpen;
+			openLen = 9;
+			closeTag = "</thought>";
+			closeLen = 10;
+		}
+
+		if (openIdx < 0)
+		{
+			outText += text.substr(pos);
+			break;
+		}
+
+		int matchClose = lower.find(closeTag, openIdx + openLen);
+		if (matchClose >= 0)
+		{
+			if (openIdx > pos) outText += text.substr(pos, openIdx - pos);
+			pos = matchClose + closeLen;
+		}
+		else
+		{
+			outText += text.substr(pos, openIdx + openLen - pos);
+			pos = openIdx + openLen;
+		}
 	}
 
-	return false;
+	string lower2 = ToAsciiLower(outText);
+	int len2 = outText.length();
+	int firstOpen = -1;
+	int remThinkOpen = lower2.find("<think>");
+	int remThoughtOpen = lower2.find("<thought>");
+	if (remThinkOpen >= 0) firstOpen = remThinkOpen;
+	if (remThoughtOpen >= 0 && (firstOpen < 0 || remThoughtOpen < firstOpen)) firstOpen = remThoughtOpen;
+
+	int scanLimit = (firstOpen >= 0) ? firstOpen : len2;
+	int lastLeadingCloseEnd = 0;
+	int p2 = 0;
+	while (p2 < scanLimit)
+	{
+		int c1 = lower2.find("</think>", p2);
+		int c2 = lower2.find("</thought>", p2);
+		int cIdx = -1;
+		int cLen = 0;
+		if (c1 >= 0 && c1 < scanLimit)
+		{
+			cIdx = c1;
+			cLen = 8;
+		}
+		if (c2 >= 0 && c2 < scanLimit && (cIdx < 0 || c2 < cIdx))
+		{
+			cIdx = c2;
+			cLen = 10;
+		}
+		if (cIdx < 0) break;
+		lastLeadingCloseEnd = cIdx + cLen;
+		p2 = lastLeadingCloseEnd;
+	}
+
+	if (lastLeadingCloseEnd > 0)
+	{
+		outText = lastLeadingCloseEnd < len2 ? outText.substr(lastLeadingCloseEnd) : "";
+	}
+
+	return outText;
 }
 
 bool HasUnclosedThinkingTag(string raw)
 {
 	if (raw.empty()) return false;
-	string lower = ToAsciiLower(raw);
-	return HasUnclosedReasoningTag(lower, "<think>", "</think>") || HasUnclosedReasoningTag(lower, "<thought>", "</thought>");
+	string stripped = StripThinkingBlocks(raw);
+	string lower = ToAsciiLower(stripped);
+	return lower.find("<think>") >= 0 || lower.find("</think>") >= 0 || lower.find("<thought>") >= 0 || lower.find("</thought>") >= 0;
 }
 
-string StripThinkingBlocks(string text)
+bool IsWhitespaceChar(string ch)
 {
-	text = StripReasoningTag(text, "<think>", "</think>");
-	text = StripReasoningTag(text, "<thought>", "</thought>");
-	return text;
+	return ch == " " || ch == "\t" || ch == "\r" || ch == "\n";
 }
 
-int FindHereIsWrapperEnd(string text, string dstLang)
+string StripHttpUrls(string text)
+{
+	string lower = ToAsciiLower(text);
+	string ret = "";
+	int pos = 0;
+	int len = text.length();
+
+	while (pos < len)
+	{
+		int httpIdx = lower.find("http://", pos);
+		int httpsIdx = lower.find("https://", pos);
+		int urlStart = -1;
+		if (httpIdx >= 0) urlStart = httpIdx;
+		if (httpsIdx >= 0 && (urlStart < 0 || httpsIdx < urlStart)) urlStart = httpsIdx;
+
+		if (urlStart < 0)
+		{
+			ret += text.substr(pos);
+			break;
+		}
+
+		ret += text.substr(pos, urlStart - pos);
+		int urlEnd = urlStart;
+		while (urlEnd < len)
+		{
+			string ch = text.substr(urlEnd, 1);
+			if (IsWhitespaceChar(ch) || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'") break;
+			urlEnd++;
+		}
+		ret += " ";
+		pos = urlEnd;
+	}
+
+	return ret;
+}
+
+int CountSubstr(string haystack, string needle)
+{
+	if (haystack.empty() || needle.empty()) return 0;
+	int count = 0;
+	int pos = 0;
+	int needleLen = needle.length();
+	while (pos < haystack.length())
+	{
+		int idx = haystack.find(needle, pos);
+		if (idx < 0) break;
+		count++;
+		pos = idx + needleLen;
+	}
+	return count;
+}
+
+int CountEmbeddedPercent20(string textLower)
+{
+	int count = 0;
+	int pos = 0;
+	int len = textLower.length();
+	while (pos < len)
+	{
+		int idx = textLower.find("%20", pos);
+		if (idx < 0) break;
+		if (idx > 0 && idx + 3 < len && !IsWhitespaceChar(textLower.substr(idx - 1, 1)) && !IsWhitespaceChar(textLower.substr(idx + 3, 1)))
+		{
+			count++;
+		}
+		pos = idx + 3;
+	}
+	return count;
+}
+
+int CountLeftAdjacentPercent20(string textLower)
+{
+	int count = 0;
+	int pos = 0;
+	int len = textLower.length();
+	while (pos < len)
+	{
+		int idx = textLower.find("%20", pos);
+		if (idx < 0) break;
+		if (idx > 0 && !IsWhitespaceChar(textLower.substr(idx - 1, 1)))
+		{
+			count++;
+		}
+		pos = idx + 3;
+	}
+	return count;
+}
+
+bool HasNewUtf8PercentSequence(string text, string originalText)
+{
+	string textLower = ToAsciiLower(text);
+	string origLower = ToAsciiLower(originalText);
+	string highChars = "89abcdef";
+	string hexLetters = "abcdef";
+	int len = textLower.length();
+	for (int i = 0; i + 2 < len; i++)
+	{
+		if (textLower.substr(i, 1) != "%") continue;
+		string h1 = textLower.substr(i + 1, 1);
+		string h2 = textLower.substr(i + 2, 1);
+		if (highChars.find(h1) < 0 || !IsHexDigit(h2)) continue;
+		if (hexLetters.find(h1) < 0 && hexLetters.find(h2) < 0) continue;
+
+		string seq3 = textLower.substr(i, 3);
+		if (origLower.find(seq3) < 0) return true;
+	}
+	return false;
+}
+
+bool IsLikelyUrlEncodedOutput(string text, string originalText)
+{
+	if (text.empty() || text.find("%") < 0) return false;
+
+	string cleanText = StripHttpUrls(text);
+	if (cleanText.find("%") < 0) return false;
+	string cleanOrig = StripHttpUrls(originalText);
+
+	string textLower = ToAsciiLower(cleanText);
+	string origLower = ToAsciiLower(cleanOrig);
+
+	if (CountSubstr(textLower, "%0a") > CountSubstr(origLower, "%0a")) return true;
+	if (CountSubstr(textLower, "%0d") > CountSubstr(origLower, "%0d")) return true;
+
+	int newEmbeddedSpace = CountEmbeddedPercent20(textLower) - CountEmbeddedPercent20(origLower);
+	if (newEmbeddedSpace > 0) return true;
+
+	int newSpace = CountSubstr(textLower, "%20") - CountSubstr(origLower, "%20");
+	if (newSpace >= 2 && (text.find(" ") < 0 || CountLeftAdjacentPercent20(textLower) > CountLeftAdjacentPercent20(origLower))) return true;
+
+	int newCommonOther = 0;
+	int d1 = CountSubstr(textLower, "%2c") - CountSubstr(origLower, "%2c");
+	if (d1 > 0) newCommonOther += d1;
+	int d2 = CountSubstr(textLower, "%3f") - CountSubstr(origLower, "%3f");
+	if (d2 > 0) newCommonOther += d2;
+	int d3 = CountSubstr(textLower, "%21") - CountSubstr(origLower, "%21");
+	if (d3 > 0) newCommonOther += d3;
+	int d4 = CountSubstr(textLower, "%2e") - CountSubstr(origLower, "%2e");
+	if (d4 > 0) newCommonOther += d4;
+	int d5 = CountSubstr(textLower, "%3a") - CountSubstr(origLower, "%3a");
+	if (d5 > 0) newCommonOther += d5;
+	int d6 = CountSubstr(textLower, "%5c") - CountSubstr(origLower, "%5c");
+	if (d6 > 0) newCommonOther += d6;
+	int d7 = CountSubstr(textLower, "%27") - CountSubstr(origLower, "%27");
+	if (d7 > 0) newCommonOther += d7;
+
+	if (newSpace >= 1 && newCommonOther >= 1) return true;
+	if (text.find(" ") < 0 && newCommonOther >= 2) return true;
+
+	return false;
+}
+
+bool IsEnglishColonSafeguard(string dstLang, string originalText)
+{
+	string lowerDst = ToAsciiLower(dstLang);
+	lowerDst.Trim();
+	if (lowerDst != "english") return false;
+	return originalText.find(":") >= 0 || originalText.find("：") >= 0;
+}
+
+int FindHereIsWrapperEnd(string text, string dstLang, string originalText = "")
 {
 	string lower = ToAsciiLower(text);
 	int prefixLen = 0;
@@ -2913,7 +3498,8 @@ int FindHereIsWrapperEnd(string text, string dstLang)
 	header.Trim();
 	if (header.empty()) return -1;
 
-	if (header.find("translat") >= 0 || header.find("subtitle") >= 0 || header.find("caption") >= 0 || header.find("output") >= 0 || header.find("version") >= 0)
+	bool suppressOutput = IsEnglishColonSafeguard(dstLang, originalText);
+	if (header.find("translat") >= 0 || header.find("subtitle") >= 0 || header.find("caption") >= 0 || (!suppressOutput && header.find("output") >= 0))
 	{
 		return colonPos + 1;
 	}
@@ -2931,25 +3517,30 @@ int FindHereIsWrapperEnd(string text, string dstLang)
 	return -1;
 }
 
-string StripInstructionalPrefix(string text, string dstLang = "")
+string StripInstructionalPrefix(string text, string dstLang = "", string originalText = "")
 {
 	text.Trim();
-	string lower = ToAsciiLower(text);
+	if (text.empty()) return text;
 
-	int stripLen = 0;
-	if (lower.find("translation:") == 0) stripLen = 12;
-	else if (lower.find("translated text:") == 0) stripLen = 16;
-	else if (lower.find("translated subtitle:") == 0) stripLen = 20;
-	else if (lower.find("output:") == 0) stripLen = 7;
-
-	if (stripLen > 0)
+	bool suppressColonLabels = IsEnglishColonSafeguard(dstLang, originalText);
+	if (!suppressColonLabels)
 	{
-		text = stripLen < text.length() ? text.substr(stripLen) : "";
-		text.Trim();
-		return text;
+		string lower = ToAsciiLower(text);
+		int stripLen = 0;
+		if (lower.find("translated subtitle:") == 0) stripLen = 20;
+		else if (lower.find("translated text:") == 0) stripLen = 16;
+		else if (lower.find("translation:") == 0) stripLen = 12;
+		else if (lower.find("output:") == 0) stripLen = 7;
+
+		if (stripLen > 0)
+		{
+			text = stripLen < text.length() ? text.substr(stripLen) : "";
+			text.Trim();
+			return text;
+		}
 	}
 
-	int hereEnd = FindHereIsWrapperEnd(text, dstLang);
+	int hereEnd = FindHereIsWrapperEnd(text, dstLang, originalText);
 	if (hereEnd > 0)
 	{
 		text = hereEnd < text.length() ? text.substr(hereEnd) : "";
@@ -2962,11 +3553,23 @@ string StripInstructionalPrefix(string text, string dstLang = "")
 
 bool IsAllowedCodeFenceLanguage(string tag, string dstLang)
 {
-	string lower = ToAsciiLower(tag);
-	lower.Trim();
-	if (lower.empty()) return false;
+	string trimmed = tag;
+	trimmed.Trim();
+	if (trimmed.empty()) return false;
+
+	string lower = ToAsciiLower(trimmed);
 
 	if (lower == "text" || lower == "txt" || lower == "plain" || lower == "plaintext" || lower == "srt" || lower == "ass" || lower == "ssa" || lower == "vtt" || lower == "sub" || lower == "subtitle" || lower == "subtitles" || lower == "md" || lower == "markdown" || lower == "html" || lower == "xml")
+	{
+		return true;
+	}
+
+	if (trimmed == "ko" || trimmed == "en" || trimmed == "ja" || trimmed == "zh" || trimmed == "fr" || trimmed == "de" || trimmed == "es" || trimmed == "it" || trimmed == "pt" || trimmed == "ru" || trimmed == "ar" || trimmed == "hi" || trimmed == "vi" || trimmed == "th" || trimmed == "id" || trimmed == "nl" || trimmed == "pl" || trimmed == "sv" || trimmed == "tr" || trimmed == "uk" || trimmed == "cs" || trimmed == "ro" || trimmed == "hu" || trimmed == "el" || trimmed == "he")
+	{
+		return true;
+	}
+
+	if (lower == "zh-cn" || lower == "zh-tw" || lower == "zh-hans" || lower == "zh-hant" || lower == "pt-br" || lower == "en-us" || lower == "en-gb" || lower == "ko-kr" || lower == "ja-jp" || lower == "korean" || lower == "english" || lower == "japanese" || lower == "chinese" || lower == "french" || lower == "german" || lower == "spanish" || lower == "italian" || lower == "portuguese" || lower == "russian" || lower == "arabic" || lower == "hindi" || lower == "vietnamese" || lower == "thai" || lower == "indonesian" || lower == "dutch" || lower == "polish" || lower == "swedish" || lower == "turkish" || lower == "ukrainian" || lower == "czech" || lower == "romanian" || lower == "hungarian" || lower == "greek" || lower == "hebrew")
 	{
 		return true;
 	}
@@ -3010,23 +3613,25 @@ string StripMarkdownCodeFence(string text, string dstLang = "")
 	return inner;
 }
 
-string CleanTranslatedText(string ret, string dstLang = "")
+string CleanTranslatedText(string ret, string dstLang = "", string originalText = "")
 {
 	ret = StripThinkingBlocks(ret);
-	ret = DecodeCommonUrlEscapes(ret);
-	ret.replace("<br>", "\n");
-	ret.replace("<BR>", "\n");
-	ret.replace("<br/>", "\n");
-	ret.replace("<BR/>", "\n");
-	ret.replace("<br />", "\n");
-	ret.replace("<BR />", "\n");
-	ret.replace("<br  />", "\n");
+	if (IsLikelyUrlEncodedOutput(ret, originalText))
+	{
+		ret = DecodeCommonUrlEscapes(ret);
+	}
+	ret = ReplaceAllCaseInsensitive(ret, "<br>", "\n");
+	ret = ReplaceAllCaseInsensitive(ret, "<br/>", "\n");
+	ret = ReplaceAllCaseInsensitive(ret, "<br />", "\n");
+	ret = ReplaceAllCaseInsensitive(ret, "<br  />", "\n");
 	ret.replace("\r\n", "\n");
 	ret.replace("\r", "\n");
+	ret.Trim();
 	for (int i = 0; i < 4; i++)
 	{
 		string prev = ret;
-		ret = StripInstructionalPrefix(ret, dstLang);
+		ret = StripMarkdownCodeFence(ret, dstLang);
+		ret = StripInstructionalPrefix(ret, dstLang, originalText);
 		ret = StripMarkdownCodeFence(ret, dstLang);
 		if (ret == prev) break;
 	}
@@ -3035,28 +3640,50 @@ string CleanTranslatedText(string ret, string dstLang = "")
 	return ret;
 }
 
-bool ContainsUrlEncodedToken(string text)
+bool ContainsUrlEncodedToken(string text, string originalText = "")
 {
-	if (text.find("%20") >= 0 || text.find("%0A") >= 0 || text.find("%0a") >= 0) return true;
-	if (text.find("%0D") >= 0 || text.find("%0d") >= 0 || text.find("%2C") >= 0 || text.find("%2c") >= 0) return true;
-	if (text.find("%3F") >= 0 || text.find("%3f") >= 0 || text.find("%5C") >= 0 || text.find("%5c") >= 0) return true;
+	if (IsLikelyUrlEncodedOutput(text, originalText)) return true;
+
+	string cleanText = StripHttpUrls(text);
+	if (cleanText.find("%") < 0) return false;
+	string cleanOrig = StripHttpUrls(originalText);
+	if (HasNewUtf8PercentSequence(cleanText, cleanOrig)) return true;
+
 	return false;
 }
 
-bool HasInstructionalWrapper(string text, string dstLang = "")
+bool HasInstructionalWrapper(string text, string dstLang = "", string originalText = "")
 {
 	string probe = text;
 	probe.Trim();
-	string lower = ToAsciiLower(probe);
+	if (HasUnclosedThinkingTag(probe)) return true;
 
-	if (FindHereIsWrapperEnd(probe, dstLang) > 0) return true;
-	if (lower.find("translation:") == 0 || lower.find("translated text:") == 0) return true;
-	if (lower.find("translated subtitle:") == 0 || lower.find("output:") == 0) return true;
+	string lower = ToAsciiLower(probe);
+	bool suppressColonLabels = IsEnglishColonSafeguard(dstLang, originalText);
+
+	if (FindHereIsWrapperEnd(probe, dstLang, originalText) > 0) return true;
+	if (!suppressColonLabels)
+	{
+		if (lower.find("translation:") == 0 || lower.find("translated text:") == 0) return true;
+		if (lower.find("translated subtitle:") == 0 || lower.find("output:") == 0) return true;
+	}
 	if (probe.find("```") >= 0) return true;
 	return false;
 }
 
-int GetQualityDefectScore(string raw, string cleaned, string originalText, array<string> &in protectedTokens, string dstLang = "")
+bool IsInvalidCleanedOutput(string cleaned, array<string> &in protectedTokens, array<string> &in protectedParts, string originalText, string dstLang = "")
+{
+	if (cleaned.empty()) return true;
+	if (!HasTranslatableText(cleaned, protectedTokens)) return true;
+	if (HasInstructionalWrapper(cleaned, dstLang, originalText)) return true;
+	if (ContainsUrlEncodedToken(cleaned, originalText)) return true;
+	if (MissingProtectedToken(cleaned, protectedTokens)) return true;
+	if (HasInvalidProtectedTokens(cleaned, protectedTokens, protectedParts)) return true;
+	if (HasUnexpectedProtectedToken(cleaned, originalText, protectedTokens)) return true;
+	return false;
+}
+
+int GetQualityDefectScore(string raw, string cleaned, string originalText, array<string> &in protectedTokens, array<string> &in protectedParts, string dstLang = "")
 {
 	if (raw.empty()) return 100;
 
@@ -3068,33 +3695,24 @@ int GetQualityDefectScore(string raw, string cleaned, string originalText, array
 
 	int score = 0;
 	if (MissingProtectedToken(cleaned, protectedTokens)) score += 50;
-	else if (HasInvalidProtectedTokens(cleaned, protectedTokens)) score += 30;
+	else if (HasInvalidProtectedTokens(cleaned, protectedTokens, protectedParts)) score += 30;
 	if (HasUnexpectedProtectedToken(cleaned, originalText, protectedTokens)) score += 30;
-	if (ContainsUrlEncodedToken(cleaned)) score += 30;
-	else if (ContainsUrlEncodedToken(visibleRaw)) score += 10;
-	if (HasInstructionalWrapper(cleaned, dstLang)) score += 30;
-	else if (HasInstructionalWrapper(visibleRaw, dstLang)) score += 10;
+	if (ContainsUrlEncodedToken(cleaned, originalText)) score += 30;
+	else if (IsLikelyUrlEncodedOutput(visibleRaw, originalText)) score += 10;
+	if (HasInstructionalWrapper(cleaned, dstLang, originalText)) score += 30;
 	if (HasUnclosedThinkingTag(raw)) score += 20;
 	return score;
 }
 
-bool NeedsQualityRetry(string raw, string cleaned, string originalText, array<string> &in protectedTokens, string dstLang = "")
+bool NeedsQualityRetry(string raw, string cleaned, string originalText, array<string> &in protectedTokens, array<string> &in protectedParts, string dstLang = "")
 {
 	if (!EnableQualityRetry || GetEffectiveMaxQualityRetries() <= 0) return false;
 	if (raw.empty()) return false;
+	if (IsInvalidCleanedOutput(cleaned, protectedTokens, protectedParts, originalText, dstLang)) return true;
 
-	return GetQualityDefectScore(raw, cleaned, originalText, protectedTokens, dstLang) > 0;
-}
+	string visibleRaw = StripThinkingBlocks(raw);
+	if (IsLikelyUrlEncodedOutput(visibleRaw, originalText)) return true;
 
-bool IsInvalidCleanedOutput(string cleaned, array<string> &in protectedTokens, string originalText, string dstLang = "")
-{
-	if (cleaned.empty()) return true;
-	if (!HasTranslatableText(cleaned, protectedTokens)) return true;
-	if (HasInstructionalWrapper(cleaned, dstLang)) return true;
-	if (ContainsUrlEncodedToken(cleaned)) return true;
-	if (MissingProtectedToken(cleaned, protectedTokens)) return true;
-	if (HasInvalidProtectedTokens(cleaned, protectedTokens)) return true;
-	if (HasUnexpectedProtectedToken(cleaned, originalText, protectedTokens)) return true;
 	return false;
 }
 
@@ -3174,35 +3792,50 @@ string Translate(string Text, string &in SrcLang, string &in DstLang)
 		return Text;
 	}
 
+	bool hasProtectedTokens = protectedTokens.size() > 0;
 	string langPrompt = (safeSrcLang.empty() ? "Translate the subtitle" : "Translate from " + safeSrcLang) + " to " + safeDstLang + ".";
-	string raw = SendTranslationRequest(url, SendHeader, BuildSystemPrompt(langPrompt, false), requestText);
-	string ret = raw.empty() ? "" : CleanTranslatedText(raw, safeDstLang);
+	string raw = SendTranslationRequest(url, SendHeader, BuildSystemPrompt(langPrompt, false, hasProtectedTokens), requestText);
+	string ret = raw.empty() ? "" : CleanTranslatedText(raw, safeDstLang, Text);
 
-	if (NeedsQualityRetry(raw, ret, Text, protectedTokens, safeDstLang))
+	if (NeedsQualityRetry(raw, ret, Text, protectedTokens, protectedParts, safeDstLang))
 	{
-		int bestScore = GetQualityDefectScore(raw, ret, Text, protectedTokens, safeDstLang);
+		int bestScore = GetQualityDefectScore(raw, ret, Text, protectedTokens, protectedParts, safeDstLang);
 		int maxRetries = GetEffectiveMaxQualityRetries();
 
 		for (int i = 0; i < maxRetries; i++)
 		{
-			string retryRaw = SendTranslationRequest(url, SendHeader, BuildSystemPrompt(langPrompt, true), requestText);
-			string retryRet = retryRaw.empty() ? "" : CleanTranslatedText(retryRaw, safeDstLang);
+			string retryRaw = SendTranslationRequest(url, SendHeader, BuildSystemPrompt(langPrompt, true, hasProtectedTokens), requestText);
+			string retryRet = retryRaw.empty() ? "" : CleanTranslatedText(retryRaw, safeDstLang, Text);
 
 			if (!retryRet.empty())
 			{
-				int retryScore = GetQualityDefectScore(retryRaw, retryRet, Text, protectedTokens, safeDstLang);
-				if (ret.empty() || retryScore < bestScore)
+				bool curInvalid = ret.empty() || IsInvalidCleanedOutput(ret, protectedTokens, protectedParts, Text, safeDstLang);
+				bool retryInvalid = IsInvalidCleanedOutput(retryRet, protectedTokens, protectedParts, Text, safeDstLang);
+				bool retryNeedsMore = NeedsQualityRetry(retryRaw, retryRet, Text, protectedTokens, protectedParts, safeDstLang);
+				int retryScore = GetQualityDefectScore(retryRaw, retryRet, Text, protectedTokens, protectedParts, safeDstLang);
+
+				bool takeRetry = false;
+				if (curInvalid)
+				{
+					if (!retryInvalid || ret.empty() || retryScore < bestScore) takeRetry = true;
+				}
+				else
+				{
+					if (!retryInvalid && (!retryNeedsMore || retryScore < bestScore)) takeRetry = true;
+				}
+
+				if (takeRetry)
 				{
 					raw = retryRaw;
 					ret = retryRet;
 					bestScore = retryScore;
+					if (!retryInvalid && !retryNeedsMore) break;
 				}
-				if (bestScore == 0) break;
 			}
 		}
 	}
 
-	if (!ret.empty() && IsInvalidCleanedOutput(ret, protectedTokens, Text, safeDstLang))
+	if (!ret.empty() && IsInvalidCleanedOutput(ret, protectedTokens, protectedParts, Text, safeDstLang))
 	{
 		SetLastError("Model output failed subtitle format validation.");
 		ret = "";
