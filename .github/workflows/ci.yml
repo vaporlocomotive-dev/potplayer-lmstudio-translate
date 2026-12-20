@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify AngelScript plugin
+        shell: powershell
+        run: |
+          python -B tests/verify_angelscript.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify PowerShell scripts
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/verify_powershell.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build and verify release archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File build_release.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $zipPath = "dist\potplayer-lmstudio-translate.zip"
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+            Write-Error "Expected release archive not found: $zipPath"
+            exit 1
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $expected = @(
+            "LICENSE",
+            "README.ko.md",
+            "README.md",
+            "SubtitleTranslate - LM Studio.as",
+            "install_lmstudio_translator.ps1"
+          )
+
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zipPath).Path)
+          try {
+            $actual = [string[]]@($archive.Entries | ForEach-Object { $_.FullName })
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+          [System.Array]::Sort($actual, [System.StringComparer]::Ordinal)
+          [System.Array]::Sort($expected, [System.StringComparer]::Ordinal)
+
+          if ($actual.Length -ne $expected.Length) {
+            Write-Error "Archive entry count mismatch: expected $($expected.Length), got $($actual.Length) ($($actual -join ', '))"
+            exit 1
+          }
+
+          for ($i = 0; $i -lt $expected.Length; $i++) {
+            if ($actual[$i] -cne $expected[$i]) {
+              Write-Error "Archive entry mismatch at index ${i}: expected '$($expected[$i])', got '$($actual[$i])'"
+              exit 1
+            }
+          }
+
+          Write-Host "Verified $($actual.Length) archive entries: $($actual -join ', ')"

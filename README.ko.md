@@ -1,48 +1,74 @@
 # PotPlayer LM Studio 자막 번역 확장
 
+[English](README.md) | 한국어
+
 LM Studio의 OpenAI 호환 로컬 서버를 사용하는 PotPlayer 자막 번역 확장입니다.
 
 ## 주요 기능
 
-- 로컬 LM Studio 서버의 `POST /v1/chat/completions` 사용
-- `http://localhost:1234`, `/v1`, `/v1/chat/completions` 형태의 URL 자동 정규화
-- 자막 원문을 URL 인코딩하지 않고 JSON escape만 적용
-- `%20`, `%0A`, `%2C`, `%3F`, `%5C` 같은 URL 인코딩 흔적 후처리
-- HTML 태그와 ASS/SSA 제어코드 보호
-- 이상 출력 감지 시 선택적 자동 재시도
+- 로컬 LM Studio 서버의 `POST /v1/chat/completions`에 `"stream": false`로 요청하며, 서버가 스트리밍 응답을 반환하더라도 SSE(`data: ...` / `[DONE]`) 폴백 파싱을 지원
+- `http://localhost:1234`, `/v1`, `/v1/chat/completions` 형태의 URL 자동 정규화(URL 칸을 비우면 `DefaultBaseUrl` 사용)
+- 자막 원문을 URL 인코딩하지 않고 JSON escape만 안전하게 적용
+- HTML 태그와 ASS/SSA 제어코드를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호하며, 독립된 마크업 구간의 자연스러운 대상 언어 어순 재배치를 허용
+- `<br>` 태그의 줄바꿈 정규화, `<think>` / `<thought>` 추론 블록 제거, 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`) 필터링, 고정점(fixed-point) 래퍼 정리, 마크업만 남거나 복구 불가능한 출력 거부(표시 및 캐시 제외)
+- `finish_reason`(`error`, `content_filter`, `length`) 처리 및 `%20`, `%0A`, `%2C`, `%3F`, `%5C` 같은 URL 인코딩 흔적 후처리
+- 특정 언어에 종속되지 않는 프롬프트로 다양한 원본/대상 언어 지원
+- 선택적 모델명과 Bearer API key(`key=`, `apiKey=`, `api_key=`) 지원
+- 설명문·Markdown·URL 인코딩 토큰·손상된 보호 토큰 감지 시 선택적 자동 재시도
 - 반복 자막 캐시로 중복 요청 감소
-- 선택적 모델명과 Bearer API key 지원
-- 설치 스크립트와 릴리즈 zip 생성 스크립트 포함
+- 보안이 강화된 원자적 설치 스크립트와 릴리즈 zip 생성 스크립트 포함
 
 ## 요구 사항
 
 - Windows용 PotPlayer
 - 로컬 서버가 켜진 LM Studio
-- LM Studio에 로드된 chat/instruct 모델
+- LM Studio에 로드된 chat/instruct 모델(서버가 명시적 모델명을 요구하거나 허용하는 경우 제외)
 
 ## 설치
 
-저장소 폴더에서 PowerShell을 관리자 권한으로 실행한 뒤:
+릴리즈 zip을 내려받았다면 zip 뷰어 안에서 직접 실행하지 말고 먼저 로컬 폴더에 압축을 푸세요. Windows에서 내려받은 파일이 차단된 경우 압축을 푼 폴더에서 차단을 해제할 수 있습니다.
+
+```powershell
+Get-ChildItem -LiteralPath . | Unblock-File
+```
+
+압축을 푼 폴더 또는 저장소 폴더에서 PowerShell을 관리자 권한으로 실행한 뒤:
 
 ```powershell
 .\install_lmstudio_translator.ps1
 ```
 
-설치 스크립트는 기존 PotPlayer 확장 파일을 자동 백업합니다.
+선택적 설치 파라미터:
+
+- `-SourcePath`: 설치할 `.as` 스크립트 경로(기본값: 스크립트 폴더의 `SubtitleTranslate - LM Studio.as`)
+- `-DestinationPath`: 대상 `.as` 파일 경로(기본값: `C:\Program Files\DAUM\PotPlayer\Extension\Subtitle\Translate\SubtitleTranslate - LM Studio.as`, 상위 디렉터리가 이미 존재해야 하며 확장자는 `.as`여야 함)
+- `-LogPath`: 설치 로그 파일 경로(기본값: 스크립트 폴더의 `install_lmstudio_translator.log`)
+
+설치 동작 및 안전 검사:
+
+- 같은 폴더의 고유 임시 파일(`*.tmp-codex-*`)로 먼저 스테이징한 뒤 설치 전후 SHA-256 해시를 검증하고 원자적으로 교체합니다(교체 후 해시 불일치 시 백업에서 자동 롤백).
+- 기존 PotPlayer 확장 파일이 있으면 교체 전에 자동 백업합니다.
 
 ```text
-C:\Program Files\DAUM\PotPlayer\Extension\Subtitle\Translate\SubtitleTranslate - LM Studio.as.bak-codex-yyyyMMdd-HHmmss
+C:\Program Files\DAUM\PotPlayer\Extension\Subtitle\Translate\SubtitleTranslate - LM Studio.as.bak-codex-yyyyMMdd-HHmmssfff-<8hex>
 ```
 
+- 리파스 포인트(심볼릭 링크/정션), UNC/네트워크 경로(`\\server\share`), NTFS 대체 데이터 스트림(`:`), 장치/확장 경로 접두사(`\\?\`, `\\.\`), Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), 끝 점/공백 경로 세그먼트, 와일드카드, 동일 파일 충돌(Windows 8.3 짧은 이름 별칭 포함)을 거부합니다.
+
 설치 후 PotPlayer를 재시작하세요.
+
+### 롤백 / 제거
+
+- **이전 버전으로 롤백**: PotPlayer의 `Extension\Subtitle\Translate\` 폴더에서 `SubtitleTranslate - LM Studio.as`를 `SubtitleTranslate - LM Studio.as.bak-codex-yyyyMMdd-HHmmssfff-<8hex>` 백업 파일로 되돌린 뒤 PotPlayer를 재시작하세요.
+- **제거**: PotPlayer의 `Extension\Subtitle\Translate\` 폴더에서 `SubtitleTranslate - LM Studio.as`(및 더 이상 필요 없는 `*.bak-codex-*` 백업 파일)를 삭제한 뒤 PotPlayer를 재시작하세요.
 
 ## LM Studio 설정
 
 1. LM Studio를 엽니다.
 2. 사용할 chat/instruct 모델을 로드합니다.
 3. Local Server를 시작합니다.
-4. PotPlayer에서 `LM Studio translate` 자막 번역 확장을 선택합니다.
-5. 로그인 창의 URL 칸에 서버 주소를 입력합니다.
+4. PotPlayer에서 `LM Studio 번역` 자막 번역 확장을 선택합니다(영문 UI에서는 `LM Studio translate`).
+5. 로그인 창의 URL 칸에 서버 주소를 입력합니다(비워 두면 `DefaultBaseUrl`인 `http://localhost:1234`를 사용합니다).
 
 자주 쓰는 URL:
 
@@ -52,21 +78,27 @@ http://localhost:1234/v1
 http://localhost:1234/v1/chat/completions
 ```
 
+확장은 위 URL 형태를 내부에서 정규화합니다(`/v1/v1` 중복 경로 멱등 처리 포함).
+
 ## 로그인 옵션
 
-첫 번째 입력 칸은 서버 URL입니다.
+첫 번째 입력 칸은 서버 URL입니다. 비워 두면 `DefaultBaseUrl`(`http://localhost:1234`)로 자동 대체됩니다.
 
-두 번째 입력 칸은 선택 사항이며 세미콜론으로 구분한 옵션을 받을 수 있습니다.
+두 번째 입력 칸은 선택 사항이며 세미콜론(`;`)으로 구분한 옵션을 받을 수 있습니다. 옵션 이름은 대소문자를 구분하지 않습니다.
 
 ```text
 model=your-model-name
 key=your-api-key
+apiKey=your-api-key
+api_key=your-api-key
 model=your-model-name;key=your-api-key
 ```
 
-`model=` 또는 `key=` 없이 텍스트만 입력하면 API key로 처리합니다.
+- Bearer API key 옵션은 `key=`, `apiKey=`, `api_key=` 별칭을 모두 지원합니다.
+- `;`가 옵션 구분자이므로 값 안에 `;`가 포함되면 `;` 위치에서 분리됩니다.
+- 인식되는 옵션 이름 없이 텍스트만 입력하면 API key로 처리합니다.
 
-LM Studio는 보통 API key가 필요 없습니다. `key=` 옵션은 다른 OpenAI 호환 서버를 사용할 때 유용합니다.
+LM Studio는 보통 API key가 필요 없습니다. `key=` / `apiKey=` / `api_key=` 옵션은 다른 OpenAI 호환 서버를 사용할 때 유용합니다.
 
 ## 주요 설정
 
@@ -94,13 +126,14 @@ int MaxCacheItems = 256;
 
 - `DefaultModel`을 비워두면 LM Studio에서 현재 로드된 모델을 사용합니다.
 - 서버가 모델명을 요구하면 `DefaultModel`을 설정하거나 로그인 옵션에 `model=...`을 입력하세요.
-- 서버 URL은 `http://` 또는 `https://`만 허용됩니다(`localhost`, IPv4, 대괄호 IPv6, LAN 호스트명 지원). 자격 증명(`@`), 쿼리 문자열(`?`), 프래그먼트(`#`), 백슬래시, 공백/제어 문자, 경로 탐색 세그먼트가 포함된 URL은 거부됩니다.
-- API key를 입력할 때 앞뒤 공백은 제거되며, 내부 공백이나 제어 문자가 포함된 키는 거부됩니다.
-- 숫자 샘플링 설정은 JSON 직렬화 전에 엄격하게 검증됩니다(`RequestTemperature` `0.0`–`2.0`, `RequestMaxTokens` `1`–`1000000`, `RequestTopP` `0.0`–`1.0`, `RequestFrequencyPenalty`·`RequestPresencePenalty` `-2.0`–`2.0`). 범위를 벗어나거나 잘못된 값은 안전한 기본값으로 대체됩니다.
-- `ProtectSubtitleMarkup`은 `<i>`, `</font>`, `{\\an8}` 같은 자막 태그를 임시 토큰으로 보호합니다.
-- `EnableQualityRetry`는 `%20`, 설명문, Markdown, 보호 토큰 누락 같은 이상 출력이 감지될 때 다시 요청합니다(`MaxQualityRetries`는 `0`–`5` 범위로 제한).
-- `EnableSubtitleCache`는 같은 자막이 반복될 때 로그아웃 또는 확장 언로드 전까지 이전 번역을 재사용합니다(`MaxCacheItems`는 `0`–`4096` 범위로 제한되며 `<= 0`이면 캐시를 끕니다). 확장 언로드 시 `OnFinalize()`가 메모리 내 자격 증명과 캐시를 비웁니다.
-- `DebugMode`는 문제를 찾을 때만 켜세요. 실패 메시지가 자막으로 보일 수 있으며, 활성 API 키·접두사 토큰(`sk-lm-`, `sk-or-`, `sk-proj-`)·`Authorization` / `Proxy-Authorization` / `Bearer` 인증 정보·URL 사용자 정보·비밀 헤더/파라미터/JSON 필드는 `[REDACTED]`로 가립니다.
+- 서버 URL은 `http://` 또는 `https://`만 허용되며 최대 `2048`자까지 지원합니다(`localhost`, 점 표기 10진 IPv4, 대괄호 IPv6, LAN 호스트명 지원). 자격 증명(`@`), 쿼리 문자열(`?`), 프래그먼트(`#`), 백슬래시, 공백/제어 문자, 16진수/혼합 기수 IPv4 표기, RFC 3986 경로 허용 목록 외 문자, 퍼센트 인코딩된 제어/구분자 바이트, 경로 탐색 세그먼트는 거부되며 `/v1/v1` 경로는 멱등하게 정규화됩니다.
+- API key와 HTTP 헤더는 RFC 9110 US-ASCII 허용 목록을 적용합니다(앞뒤 공백 제거 후 `api_key <= 4096`자, 헤더 `<= 8192`자). 내부 공백이나 제어 문자가 포함된 키는 거부됩니다.
+- 숫자 샘플링 설정은 JSON 직렬화 전에 엄격하게 검증됩니다(`RequestTemperature` `0.0`–`2.0`, `RequestMaxTokens` `1`–`1000000`, `RequestTopP` `0.0`–`1.0`, `RequestFrequencyPenalty`·`RequestPresencePenalty` `-2.0`–`2.0`). 빈 문자열(`""`)로 설정하면 해당 필드를 JSON 요청에서 생략하며, 비어 있지 않은 잘못된 값은 안전한 기본값으로 대체됩니다(`RequestTemperature`, `RequestTopP` 같은 비음수 설정은 `-`로 시작하면 기본값으로 대체). 부호가 있는 페널티 설정은 `-0` / `-0.0`을 `0`으로 정규화합니다.
+- 요청 본문에는 `"stream": false`가 포함되며, 서버가 여전히 SSE(`data: ...` / `[DONE]`) 형식으로 응답해도 폴백 파싱을 수행합니다. `finish_reason`이 `error`, `content_filter`, `length`인 응답은 명시적으로 처리하여 잘리거나 차단된 출력이 정상 번역으로 통과하지 않도록 합니다.
+- `ProtectSubtitleMarkup`은 `<i>`, `</font>`, `{\\an8}` 같은 자막 태그를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호하고 독립 마크업 구간의 자연스러운 대상 언어 어순 재배치를 허용합니다. 또한 `<br>` 태그를 줄바꿈으로 정규화하고, `<think>` / `<thought>` 블록을 제거하며, 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`)를 걸러내고, 고정점(fixed-point) 래퍼 정리를 적용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다.
+- `EnableQualityRetry`는 `%20`, 설명문, Markdown, 보호 토큰 누락/손상 같은 이상 출력이 감지될 때 다시 요청합니다(`MaxQualityRetries`는 `0`–`5` 범위로 제한).
+- `EnableSubtitleCache`는 같은 URL·모델·원본/대상 언어에서 반복되는 자막에 대해 로그아웃 또는 확장 언로드 전까지 이전 번역을 재사용합니다(`MaxCacheItems`는 `0`–`4096` 범위로 제한되며 `<= 0`이면 캐시를 끕니다). 확장 언로드 시 `OnFinalize()`가 메모리 내 자격 증명과 캐시를 비웁니다.
+- `DebugMode`는 문제를 찾을 때만 켜세요. 실패 메시지가 자막으로 보일 수 있으며(최대 `512` UTF-8 바이트), 활성 API 키·접두사 토큰(`sk-lm-`, `sk-or-`, `sk-proj-`, `sk-ant-`, `sk-svcacct-`, `gsk_`, `hf_`, `xai-`, `ghp_`, `gho_`, `github_pat_` 및 16자 이상의 일반 `sk-` 토큰)·`Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` 전체 값·`Bearer` 인증 정보·URL 사용자 정보(`user:pa;ss@` 및 이스케이프된 `:\/\/` 포함)·JSON 이스케이프 따옴표/`api_key` 필드는 `[REDACTED]`로 가립니다.
 - 모델 응답이 느리지만 결국 성공한다면 `RequestTimeoutMs`를 늘려 보세요(양수일 때 `1000`–`300000` ms 범위로 제한되며 `<= 0`이면 `30000`을 사용합니다).
 
 ## 릴리즈 zip 만들기
@@ -115,13 +148,22 @@ int MaxCacheItems = 256;
 dist\potplayer-lmstudio-translate.zip
 ```
 
-zip에는 다음 파일이 포함됩니다.
+zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개)와 대소문자 구분 파일명을 검증합니다. 포함되는 파일은 다음과 같습니다.
 
 - `SubtitleTranslate - LM Studio.as`
 - `install_lmstudio_translator.ps1`
 - `README.md`
 - `README.ko.md`
 - `LICENSE`
+
+## 로컬 검증
+
+저장소 루트에서 다음 검증 스크립트를 실행할 수 있습니다.
+
+```powershell
+python tests/verify_angelscript.py
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/verify_powershell.ps1
+```
 
 ## 라이선스
 
@@ -133,16 +175,27 @@ zip에는 다음 파일이 포함됩니다.
 
 - LM Studio Local Server가 켜져 있는지 확인하세요.
 - 모델이 로드되어 있는지 확인하세요.
-- URL은 우선 `http://localhost:1234`로 시도하세요.
+- URL은 우선 `http://localhost:1234`로 시도하거나 비워 두고 `DefaultBaseUrl`을 사용해 보세요.
 - 확장 파일 교체 후 PotPlayer를 재시작하세요.
 - 필요하면 `DebugMode = true`로 바꿔 원인을 확인하세요.
 
 ### 다른 OpenAI 호환 서버를 사용할 때 실패하는 경우
 
-- 두 번째 입력 칸에 `key=...`를 입력하세요.
+- 두 번째 입력 칸에 `key=...`(또는 `apiKey=...`, `api_key=...`)를 입력하세요.
 - 서버가 모델명을 요구하면 `model=...`을 입력하세요.
 - 서버가 `/v1/chat/completions`를 지원하는지 확인하세요.
 
 ### `%20` 같은 문자가 계속 보일 때
 
 이 확장은 원문 URL 인코딩을 하지 않고, 흔한 URL escape를 후처리합니다. 그래도 모델이 인코딩된 출력을 계속 만들면 더 낮은 temperature나 다른 모델을 사용해 보세요.
+
+### 자막 태그가 변경되거나 사라짐
+
+`ProtectSubtitleMarkup = true`를 유지하세요. 모델에 보내기 전에 HTML 태그와 ASS/SSA 제어코드를 최대 128개의 임시 토큰으로 보호하고, 독립된 마크업 구간의 어순 재배치를 허용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다.
+
+### 번역이 너무 느림
+
+- 더 작고 빠른 모델을 사용해 보세요.
+- `RequestMaxTokens` 값을 줄여 보세요.
+- 반복 자막에 대해 `EnableSubtitleCache = true`를 유지하세요.
+- 모델이 응답은 하지만 시간이 오래 걸린다면 `RequestTimeoutMs`를 늘려 보세요.

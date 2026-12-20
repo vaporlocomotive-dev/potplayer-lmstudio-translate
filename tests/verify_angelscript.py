@@ -1,0 +1,2836 @@
+#!/usr/bin/env python3
+"""Static and behavioral verification suite for 'SubtitleTranslate - LM Studio.as'.
+
+Uses Python 3 standard library only. Parses the real AngelScript source file,
+validates static invariants (encoding, CRLF, forbidden APIs, zero string
+indexing, balanced delimiters, PotPlayer callbacks, HTTP/security invariants,
+README config sync), transpiles the AST directly to Python with a byte-exact
+PotPlayer AngelScript runtime, and executes comprehensive behavioral tests.
+"""
+
+from __future__ import annotations
+
+import json
+import locale
+import re
+import sys
+import time
+import urllib.parse
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AS_PATH = REPO_ROOT / "SubtitleTranslate - LM Studio.as"
+README_EN_PATH = REPO_ROOT / "README.md"
+README_KO_PATH = REPO_ROOT / "README.ko.md"
+
+
+# =============================================================================
+# 1. AngelScript Lexer
+# =============================================================================
+
+KEYWORDS = {
+    "void", "bool", "int", "double", "uintptr", "string", "array",
+    "JsonValue", "JsonReader",
+    "if", "else", "while", "for", "return", "break", "continue",
+    "true", "false", "in", "out", "inout",
+}
+
+MULTI_OPS = {"==", "!=", "<=", ">=", "&&", "||", "++", "--", "+=", "*="}
+SINGLE_OPS = set("{}()[];,.:?=!<>+-*/%&")
+
+
+@dataclass(frozen=True)
+class Token:
+    kind: str       # IDENT, KW, INT, FLOAT, STR, OP, EOF
+    value: Any      # str | int | float | bytes
+    raw: str        # original source slice
+    line: int
+    col: int
+
+
+def _decode_as_string_literal(raw_inner: str, line: int, col: int) -> bytes:
+    """Decode an AngelScript double-quoted string literal to raw UTF-8 bytes."""
+    out = bytearray()
+    i = 0
+    n = len(raw_inner)
+    while i < n:
+        ch = raw_inner[i]
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            i += 1
+            continue
+        if i + 1 >= n:
+            raise SyntaxError(f"Unterminated escape at line {line}:{col}")
+        esc = raw_inner[i + 1]
+        if esc == "\\":
+            out.append(0x5C)
+            i += 2
+        elif esc == '"':
+            out.append(0x22)
+            i += 2
+        elif esc == "'":
+            out.append(0x27)
+            i += 2
+        elif esc == "n":
+            out.append(0x0A)
+            i += 2
+        elif esc == "r":
+            out.append(0x0D)
+            i += 2
+        elif esc == "t":
+            out.append(0x09)
+            i += 2
+        elif esc == "0":
+            out.append(0x00)
+            i += 2
+        elif esc == "x":
+            if i + 3 >= n:
+                raise SyntaxError(f"Short \\x escape at line {line}:{col}")
+            hex_digits = raw_inner[i + 2:i + 4]
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}", hex_digits):
+                raise SyntaxError(f"Invalid \\x{hex_digits} escape at line {line}:{col}")
+            out.append(int(hex_digits, 16))
+            i += 4
+        else:
+            raise SyntaxError(f"Unsupported escape \\{esc} at line {line}:{col}")
+    return bytes(out)
+
+
+def tokenize(source: str) -> list[Token]:
+    tokens: list[Token] = []
+    i = 0
+    n = len(source)
+    line = 1
+    col = 1
+
+    while i < n:
+        ch = source[i]
+
+        # Whitespace
+        if ch in " \t\r\n":
+            if ch == "\n":
+                line += 1
+                col = 1
+            else:
+                col += 1
+            i += 1
+            continue
+
+        # Line comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            col += 2
+            while i < n and source[i] != "\n":
+                i += 1
+                col += 1
+            continue
+
+        # Block comment
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            start_line, start_col = line, col
+            i += 2
+            col += 2
+            closed = False
+            while i + 1 < n:
+                if source[i] == "*" and source[i + 1] == "/":
+                    i += 2
+                    col += 2
+                    closed = True
+                    break
+                if source[i] == "\n":
+                    line += 1
+                    col = 1
+                else:
+                    col += 1
+                i += 1
+            if not closed:
+                raise SyntaxError(f"Unterminated block comment at line {start_line}:{start_col}")
+            continue
+
+        # String literal
+        if ch == '"':
+            start_line, start_col = line, col
+            start = i
+            i += 1
+            col += 1
+            raw_chars: list[str] = []
+            closed = False
+            while i < n:
+                c = source[i]
+                if c == "\n":
+                    raise SyntaxError(f"Unterminated string literal at line {start_line}:{start_col}")
+                if c == "\\":
+                    if i + 1 >= n:
+                        raise SyntaxError(f"Unterminated string escape at line {start_line}:{start_col}")
+                    raw_chars.append(c)
+                    raw_chars.append(source[i + 1])
+                    i += 2
+                    col += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    col += 1
+                    closed = True
+                    break
+                raw_chars.append(c)
+                i += 1
+                col += 1
+            if not closed:
+                raise SyntaxError(f"Unterminated string literal at line {start_line}:{start_col}")
+            raw_inner = "".join(raw_chars)
+            decoded = _decode_as_string_literal(raw_inner, start_line, start_col)
+            tokens.append(Token("STR", decoded, source[start:i], start_line, start_col))
+            continue
+
+        # Number literal
+        if ch.isdigit():
+            start_col = col
+            start = i
+            is_float = False
+            while i < n and source[i].isdigit():
+                i += 1
+                col += 1
+            if i < n and source[i] == "." and i + 1 < n and source[i + 1].isdigit():
+                is_float = True
+                i += 1
+                col += 1
+                while i < n and source[i].isdigit():
+                    i += 1
+                    col += 1
+            raw = source[start:i]
+            if is_float:
+                tokens.append(Token("FLOAT", float(raw), raw, line, start_col))
+            else:
+                tokens.append(Token("INT", int(raw), raw, line, start_col))
+            continue
+
+        # Identifier / keyword
+        if ch.isalpha() or ch == "_":
+            start_col = col
+            start = i
+            while i < n and (source[i].isalnum() or source[i] == "_"):
+                i += 1
+                col += 1
+            raw = source[start:i]
+            kind = "KW" if raw in KEYWORDS else "IDENT"
+            tokens.append(Token(kind, raw, raw, line, start_col))
+            continue
+
+        # Multi-char operators
+        if i + 1 < n and source[i:i + 2] in MULTI_OPS:
+            op = source[i:i + 2]
+            tokens.append(Token("OP", op, op, line, col))
+            i += 2
+            col += 2
+            continue
+
+        # Single-char operators
+        if ch in SINGLE_OPS:
+            tokens.append(Token("OP", ch, ch, line, col))
+            i += 1
+            col += 1
+            continue
+
+        raise SyntaxError(f"Unexpected character {ch!r} at line {line}:{col}")
+
+    tokens.append(Token("EOF", "", "", line, col))
+    return tokens
+
+
+# =============================================================================
+# 2. AngelScript AST & Recursive-Descent Parser
+# =============================================================================
+
+@dataclass
+class Param:
+    type_name: str
+    ref_mode: str  # "", "in", "out", "inout"
+    name: str
+    default_expr: Any  # Expr | None
+
+
+@dataclass
+class GlobalVar:
+    type_name: str
+    name: str
+    init_expr: Any
+    line: int
+
+
+@dataclass
+class FuncDef:
+    ret_type: str
+    name: str
+    params: list[Param]
+    body: "Block"
+    line: int
+
+
+@dataclass
+class Block:
+    stmts: list[Any]
+
+
+@dataclass
+class VarDecl:
+    type_name: str
+    decls: list[tuple[str, Any]]  # [(name, init_expr_or_None), ...]
+
+
+@dataclass
+class IfStmt:
+    cond: Any
+    then_branch: Any
+    else_branch: Any
+
+
+@dataclass
+class WhileStmt:
+    cond: Any
+    body: Any
+
+
+@dataclass
+class ForStmt:
+    init: Any
+    cond: Any
+    step: Any
+    body: Any
+
+
+@dataclass
+class ReturnStmt:
+    expr: Any
+
+
+@dataclass
+class BreakStmt:
+    pass
+
+
+@dataclass
+class ContinueStmt:
+    pass
+
+
+@dataclass
+class ExprStmt:
+    expr: Any
+
+
+@dataclass
+class LitInt:
+    value: int
+
+
+@dataclass
+class LitFloat:
+    value: float
+
+
+@dataclass
+class LitBool:
+    value: bool
+
+
+@dataclass
+class LitStr:
+    value: bytes
+    raw: str
+
+
+@dataclass
+class ArrayLit:
+    items: list[Any]
+
+
+@dataclass
+class Ident:
+    name: str
+    line: int
+
+
+@dataclass
+class UnaryOp:
+    op: str
+    expr: Any
+
+
+@dataclass
+class BinaryOp:
+    op: str
+    left: Any
+    right: Any
+
+
+@dataclass
+class TernaryOp:
+    cond: Any
+    then_expr: Any
+    else_expr: Any
+
+
+@dataclass
+class AssignOp:
+    op: str  # "=", "+=", "*="
+    target: Any
+    value: Any
+
+
+@dataclass
+class PostOp:
+    op: str  # "++", "--"
+    target: Any
+
+
+@dataclass
+class CallExpr:
+    name: str
+    args: list[Any]
+    line: int
+
+
+@dataclass
+class MethodCallExpr:
+    obj: Any
+    method: str
+    args: list[Any]
+    line: int
+
+
+@dataclass
+class IndexExpr:
+    obj: Any
+    index: Any
+    line: int
+
+
+TYPE_STARTERS = {"void", "bool", "int", "double", "uintptr", "string", "array", "JsonValue", "JsonReader"}
+
+
+class Parser:
+    def __init__(self, tokens: list[Token]):
+        self.tokens = tokens
+        self.pos = 0
+
+    def peek(self, offset: int = 0) -> Token:
+        idx = self.pos + offset
+        return self.tokens[idx] if idx < len(self.tokens) else self.tokens[-1]
+
+    def match(self, kind: str, value: Any = None) -> Token | None:
+        tok = self.peek()
+        if tok.kind == kind and (value is None or tok.value == value):
+            self.pos += 1
+            return tok
+        return None
+
+    def expect(self, kind: str, value: Any = None) -> Token:
+        tok = self.peek()
+        if tok.kind != kind or (value is not None and tok.value != value):
+            raise SyntaxError(
+                f"Expected {kind} {value!r}, got {tok.kind} {tok.value!r} at line {tok.line}:{tok.col}"
+            )
+        self.pos += 1
+        return tok
+
+    def is_type_start(self) -> bool:
+        tok = self.peek()
+        return tok.kind == "KW" and tok.value in TYPE_STARTERS
+
+    def parse_type(self) -> str:
+        tok = self.expect("KW")
+        if tok.value == "array":
+            self.expect("OP", "<")
+            inner = self.parse_type()
+            self.expect("OP", ">")
+            return f"array<{inner}>"
+        if tok.value not in TYPE_STARTERS:
+            raise SyntaxError(f"Expected type, got {tok.value!r} at line {tok.line}:{tok.col}")
+        return tok.value
+
+    def parse_program(self) -> tuple[list[GlobalVar], list[FuncDef]]:
+        globals_list: list[GlobalVar] = []
+        funcs_list: list[FuncDef] = []
+        while self.peek().kind != "EOF":
+            start_line = self.peek().line
+            tname = self.parse_type()
+            name_tok = self.expect("IDENT")
+            if self.match("OP", "("):
+                params = self.parse_params()
+                self.expect("OP", ")")
+                body = self.parse_block()
+                funcs_list.append(FuncDef(tname, name_tok.value, params, body, start_line))
+            else:
+                init_expr = None
+                if self.match("OP", "="):
+                    if self.peek().kind == "OP" and self.peek().value == "{":
+                        init_expr = self.parse_array_lit()
+                    else:
+                        init_expr = self.parse_expr()
+                self.expect("OP", ";")
+                globals_list.append(GlobalVar(tname, name_tok.value, init_expr, start_line))
+        return globals_list, funcs_list
+
+    def parse_params(self) -> list[Param]:
+        params: list[Param] = []
+        if self.peek().kind == "OP" and self.peek().value == ")":
+            return params
+        while True:
+            tname = self.parse_type()
+            ref_mode = ""
+            if self.match("OP", "&"):
+                ref_tok = self.expect("KW")
+                if ref_tok.value not in ("in", "out", "inout"):
+                    raise SyntaxError(f"Invalid ref modifier {ref_tok.value!r} at line {ref_tok.line}")
+                ref_mode = ref_tok.value
+            pname = self.expect("IDENT").value
+            default_expr = None
+            if self.match("OP", "="):
+                default_expr = self.parse_expr()
+            params.append(Param(tname, ref_mode, pname, default_expr))
+            if not self.match("OP", ","):
+                break
+        return params
+
+    def parse_array_lit(self) -> ArrayLit:
+        self.expect("OP", "{")
+        items: list[Any] = []
+        if not (self.peek().kind == "OP" and self.peek().value == "}"):
+            while True:
+                items.append(self.parse_expr())
+                if not self.match("OP", ","):
+                    break
+                if self.peek().kind == "OP" and self.peek().value == "}":
+                    break
+        self.expect("OP", "}")
+        return ArrayLit(items)
+
+    def parse_block(self) -> Block:
+        self.expect("OP", "{")
+        stmts: list[Any] = []
+        while not (self.peek().kind == "OP" and self.peek().value == "}"):
+            if self.peek().kind == "EOF":
+                raise SyntaxError("Unexpected EOF inside block")
+            stmts.append(self.parse_stmt())
+        self.expect("OP", "}")
+        return Block(stmts)
+
+    def parse_stmt(self) -> Any:
+        tok = self.peek()
+        if tok.kind == "OP" and tok.value == "{":
+            return self.parse_block()
+        if tok.kind == "KW" and tok.value == "if":
+            self.pos += 1
+            self.expect("OP", "(")
+            cond = self.parse_expr()
+            self.expect("OP", ")")
+            then_b = self.parse_stmt()
+            else_b = None
+            if self.match("KW", "else"):
+                else_b = self.parse_stmt()
+            return IfStmt(cond, then_b, else_b)
+        if tok.kind == "KW" and tok.value == "while":
+            self.pos += 1
+            self.expect("OP", "(")
+            cond = self.parse_expr()
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return WhileStmt(cond, body)
+        if tok.kind == "KW" and tok.value == "for":
+            self.pos += 1
+            self.expect("OP", "(")
+            init = None
+            if not (self.peek().kind == "OP" and self.peek().value == ";"):
+                if self.is_type_start():
+                    init = self.parse_var_decl(consume_semi=False)
+                else:
+                    init = ExprStmt(self.parse_expr())
+            self.expect("OP", ";")
+            cond = None
+            if not (self.peek().kind == "OP" and self.peek().value == ";"):
+                cond = self.parse_expr()
+            self.expect("OP", ";")
+            step = None
+            if not (self.peek().kind == "OP" and self.peek().value == ")"):
+                step = self.parse_expr()
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return ForStmt(init, cond, step, body)
+        if tok.kind == "KW" and tok.value == "return":
+            self.pos += 1
+            expr = None
+            if not (self.peek().kind == "OP" and self.peek().value == ";"):
+                expr = self.parse_expr()
+            self.expect("OP", ";")
+            return ReturnStmt(expr)
+        if tok.kind == "KW" and tok.value == "break":
+            self.pos += 1
+            self.expect("OP", ";")
+            return BreakStmt()
+        if tok.kind == "KW" and tok.value == "continue":
+            self.pos += 1
+            self.expect("OP", ";")
+            return ContinueStmt()
+        if self.is_type_start():
+            return self.parse_var_decl(consume_semi=True)
+        expr = self.parse_expr()
+        self.expect("OP", ";")
+        return ExprStmt(expr)
+
+    def parse_var_decl(self, consume_semi: bool) -> VarDecl:
+        tname = self.parse_type()
+        decls: list[tuple[str, Any]] = []
+        while True:
+            vname = self.expect("IDENT").value
+            init = None
+            if self.match("OP", "="):
+                if self.peek().kind == "OP" and self.peek().value == "{":
+                    init = self.parse_array_lit()
+                else:
+                    init = self.parse_expr()
+            decls.append((vname, init))
+            if not self.match("OP", ","):
+                break
+        if consume_semi:
+            self.expect("OP", ";")
+        return VarDecl(tname, decls)
+
+    def parse_expr(self) -> Any:
+        return self.parse_assign()
+
+    def parse_assign(self) -> Any:
+        left = self.parse_ternary()
+        tok = self.peek()
+        if tok.kind == "OP" and tok.value in ("=", "+=", "*="):
+            self.pos += 1
+            right = self.parse_assign()
+            return AssignOp(tok.value, left, right)
+        return left
+
+    def parse_ternary(self) -> Any:
+        cond = self.parse_or()
+        if self.match("OP", "?"):
+            then_e = self.parse_expr()
+            self.expect("OP", ":")
+            else_e = self.parse_ternary()
+            return TernaryOp(cond, then_e, else_e)
+        return cond
+
+    def parse_or(self) -> Any:
+        left = self.parse_and()
+        while self.match("OP", "||"):
+            right = self.parse_and()
+            left = BinaryOp("||", left, right)
+        return left
+
+    def parse_and(self) -> Any:
+        left = self.parse_eq()
+        while self.match("OP", "&&"):
+            right = self.parse_eq()
+            left = BinaryOp("&&", left, right)
+        return left
+
+    def parse_eq(self) -> Any:
+        left = self.parse_rel()
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value in ("==", "!="):
+                self.pos += 1
+                left = BinaryOp(tok.value, left, self.parse_rel())
+            else:
+                break
+        return left
+
+    def parse_rel(self) -> Any:
+        left = self.parse_add()
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value in ("<", "<=", ">", ">="):
+                self.pos += 1
+                left = BinaryOp(tok.value, left, self.parse_add())
+            else:
+                break
+        return left
+
+    def parse_add(self) -> Any:
+        left = self.parse_mul()
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value in ("+", "-"):
+                self.pos += 1
+                left = BinaryOp(tok.value, left, self.parse_mul())
+            else:
+                break
+        return left
+
+    def parse_mul(self) -> Any:
+        left = self.parse_unary()
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value in ("*", "/", "%"):
+                self.pos += 1
+                left = BinaryOp(tok.value, left, self.parse_unary())
+            else:
+                break
+        return left
+
+    def parse_unary(self) -> Any:
+        tok = self.peek()
+        if tok.kind == "OP" and tok.value in ("!", "-"):
+            self.pos += 1
+            return UnaryOp(tok.value, self.parse_unary())
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> Any:
+        expr = self.parse_primary()
+        while True:
+            tok = self.peek()
+            if tok.kind == "OP" and tok.value == ".":
+                self.pos += 1
+                m_tok = self.expect("IDENT")
+                self.expect("OP", "(")
+                args = self.parse_args()
+                self.expect("OP", ")")
+                expr = MethodCallExpr(expr, m_tok.value, args, m_tok.line)
+            elif tok.kind == "OP" and tok.value == "[":
+                line = tok.line
+                self.pos += 1
+                idx = self.parse_expr()
+                self.expect("OP", "]")
+                expr = IndexExpr(expr, idx, line)
+            elif tok.kind == "OP" and tok.value in ("++", "--"):
+                self.pos += 1
+                expr = PostOp(tok.value, expr)
+            else:
+                break
+        return expr
+
+    def parse_args(self) -> list[Any]:
+        args: list[Any] = []
+        if self.peek().kind == "OP" and self.peek().value == ")":
+            return args
+        while True:
+            args.append(self.parse_expr())
+            if not self.match("OP", ","):
+                break
+        return args
+
+    def parse_primary(self) -> Any:
+        tok = self.peek()
+        if tok.kind == "INT":
+            self.pos += 1
+            return LitInt(tok.value)
+        if tok.kind == "FLOAT":
+            self.pos += 1
+            return LitFloat(tok.value)
+        if tok.kind == "KW" and tok.value in ("true", "false"):
+            self.pos += 1
+            return LitBool(tok.value == "true")
+        if tok.kind == "STR":
+            self.pos += 1
+            return LitStr(tok.value, tok.raw)
+        if tok.kind == "IDENT":
+            self.pos += 1
+            if self.match("OP", "("):
+                args = self.parse_args()
+                self.expect("OP", ")")
+                return CallExpr(tok.value, args, tok.line)
+            return Ident(tok.value, tok.line)
+        if tok.kind == "OP" and tok.value == "(":
+            self.pos += 1
+            expr = self.parse_expr()
+            self.expect("OP", ")")
+            return expr
+        raise SyntaxError(f"Unexpected token {tok.kind} {tok.value!r} at line {tok.line}:{tok.col}")
+
+
+# =============================================================================
+# 3. Byte-Exact PotPlayer AngelScript Runtime
+# =============================================================================
+
+_ASCII_WS = b" \t\r\n\v\f"
+
+
+class Box:
+    """Mutable reference box for primitive &out / &inout parameters."""
+    __slots__ = ("v",)
+
+    def __init__(self, v: Any = 0):
+        self.v = v
+
+
+class ASString:
+    """Byte-oriented mutable AngelScript string (matching PotPlayer std::string)."""
+    __slots__ = ("_buf",)
+
+    def __init__(self, initial: bytes | bytearray | str | "ASString" = b""):
+        if isinstance(initial, ASString):
+            self._buf = bytearray(initial._buf)
+        elif isinstance(initial, bytearray):
+            self._buf = bytearray(initial)
+        elif isinstance(initial, bytes):
+            self._buf = bytearray(initial)
+        elif isinstance(initial, str):
+            self._buf = bytearray(initial.encode("utf-8"))
+        else:
+            raise TypeError(f"Cannot convert {type(initial)} to ASString")
+
+    @staticmethod
+    def from_val(v: Any) -> "ASString":
+        return ASString(v)
+
+    def copy(self) -> "ASString":
+        return ASString(self._buf)
+
+    def set(self, other: Any) -> "ASString":
+        if isinstance(other, ASString):
+            self._buf[:] = other._buf
+        elif isinstance(other, (bytes, bytearray)):
+            self._buf[:] = other
+        elif isinstance(other, str):
+            self._buf[:] = other.encode("utf-8")
+        else:
+            raise TypeError(f"Cannot assign {type(other)} to ASString")
+        return self
+
+    def length(self) -> int:
+        return len(self._buf)
+
+    def empty(self) -> bool:
+        return len(self._buf) == 0
+
+    def substr(self, pos: int, count: int | None = None) -> "ASString":
+        n = len(self._buf)
+        if pos < 0:
+            pos = 0
+        if pos >= n:
+            return ASString(b"")
+        if count is None:
+            return ASString(self._buf[pos:])
+        if count <= 0:
+            return ASString(b"")
+        return ASString(self._buf[pos:pos + count])
+
+    def find(self, needle: "ASString", pos: int = 0) -> int:
+        if pos < 0:
+            pos = 0
+        if pos > len(self._buf):
+            return -1
+        return self._buf.find(needle._buf, pos)
+
+    def Trim(self) -> None:
+        self._buf[:] = self._buf.strip(_ASCII_WS)
+
+    def replace(self, old: "ASString", new: "ASString") -> None:
+        if len(old._buf) == 0:
+            return
+        self._buf[:] = self._buf.replace(old._buf, new._buf)
+
+    def Right(self, count: int) -> "ASString":
+        if count <= 0:
+            return ASString(b"")
+        return ASString(self._buf[-count:])
+
+    def to_bytes(self) -> bytes:
+        return bytes(self._buf)
+
+    def to_str(self) -> str:
+        return self._buf.decode("utf-8")
+
+    def __add__(self, other: "ASString") -> "ASString":
+        res = bytearray(self._buf)
+        res.extend(other._buf)
+        return ASString(res)
+
+    def __iadd__(self, other: "ASString") -> "ASString":
+        self._buf.extend(other._buf)
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, ASString):
+            return self._buf == other._buf
+        if isinstance(other, bytes):
+            return bytes(self._buf) == other
+        if isinstance(other, str):
+            return self._buf == other.encode("utf-8")
+        return False
+
+    def __ne__(self, other: object) -> bool:
+        return not self.__eq__(other)
+
+    def __repr__(self) -> str:
+        return f"ASString({bytes(self._buf)!r})"
+
+
+class ASArray:
+    """AngelScript array<string> container."""
+    __slots__ = ("_items",)
+
+    def __init__(self, items: list[ASString] | None = None):
+        self._items: list[ASString] = [ASString.from_val(x) for x in (items or [])]
+
+    def copy(self) -> "ASArray":
+        return ASArray([x.copy() for x in self._items])
+
+    def size(self) -> int:
+        return len(self._items)
+
+    def insertLast(self, item: ASString) -> None:
+        self._items.append(ASString.from_val(item))
+
+    def removeAt(self, index: int) -> None:
+        del self._items[index]
+
+    def erase(self, index: int) -> None:
+        del self._items[index]
+
+    def __getitem__(self, index: int) -> ASString:
+        return self._items[index]
+
+    def __setitem__(self, index: int, value: ASString) -> None:
+        self._items[index] = ASString.from_val(value)
+
+    def to_list(self) -> list[str]:
+        return [x.to_str() for x in self._items]
+
+
+class JsonValue:
+    """PotPlayer AngelScript JsonValue wrapper."""
+    __slots__ = ("_val",)
+
+    def __init__(self, val: Any = None):
+        self._val = val
+
+    def isObject(self) -> bool:
+        return isinstance(self._val, dict)
+
+    def isArray(self) -> bool:
+        return isinstance(self._val, list)
+
+    def isString(self) -> bool:
+        return isinstance(self._val, str)
+
+    def isIntegral(self) -> bool:
+        return isinstance(self._val, int) and not isinstance(self._val, bool)
+
+    def asString(self) -> ASString:
+        if isinstance(self._val, str):
+            return ASString(self._val.encode("utf-8"))
+        return ASString(b"")
+
+    def asInt(self) -> int:
+        if isinstance(self._val, int) and not isinstance(self._val, bool):
+            return self._val
+        return 0
+
+    def size(self) -> int:
+        if isinstance(self._val, (list, dict)):
+            return len(self._val)
+        return 0
+
+    def getKeys(self) -> ASArray:
+        if isinstance(self._val, dict):
+            return ASArray([ASString(k.encode("utf-8")) for k in self._val.keys()])
+        return ASArray()
+
+    def __getitem__(self, key: Any) -> "JsonValue":
+        if isinstance(self._val, dict):
+            k = key.to_str() if isinstance(key, ASString) else str(key)
+            if k in self._val:
+                return JsonValue(self._val[k])
+            return JsonValue(None)
+        if isinstance(self._val, list) and isinstance(key, int):
+            if 0 <= key < len(self._val):
+                return JsonValue(self._val[key])
+            return JsonValue(None)
+        return JsonValue(None)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+class JsonReader:
+    def parse(self, text: ASString, out_root: JsonValue) -> bool:
+        try:
+            raw = text.to_bytes().decode("utf-8")
+            parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            out_root._val = None
+            return False
+        out_root._val = parsed
+        return True
+
+
+def _format_int(val: int) -> ASString:
+    return ASString(str(int(val)).encode("ascii"))
+
+
+class HostMock:
+    """Mockable PotPlayer Host* callbacks with HTTP handle leak detection."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.responses: list[tuple[int, bytes | str] | None] = []
+        self.open_handles: dict[int, tuple[int, bytes]] = {}
+        self.next_handle = 1
+        self.timeouts: list[int] = []
+        self.console_opened = 0
+
+    def queue_response(self, status: int, body: bytes | str) -> None:
+        self.responses.append((status, body))
+
+    def queue_open_failure(self) -> None:
+        self.responses.append(None)
+
+    def HostIncTimeOut(self, ms: int) -> None:
+        self.timeouts.append(int(ms))
+
+    def HostOpenConsole(self) -> None:
+        self.console_opened += 1
+
+    def HostUrlEncode(self, text: ASString) -> ASString:
+        return ASString(
+            urllib.parse.quote_from_bytes(
+                text.to_bytes(),
+                safe=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~",
+            ).encode("ascii")
+        )
+
+    def HostOpenHTTP(
+        self,
+        url: ASString,
+        user_agent: ASString,
+        header: ASString,
+        post_data: ASString,
+        no_cookie: bool = False,
+    ) -> int:
+        self.requests.append({
+            "url": url.to_str(),
+            "user_agent": user_agent.to_str(),
+            "header": header.to_str(),
+            "post_data": post_data.to_str(),
+            "no_cookie": bool(no_cookie),
+        })
+        if not self.responses:
+            return 0
+        resp = self.responses.pop(0)
+        if resp is None:
+            return 0
+        status, body = resp
+        body_bytes = body if isinstance(body, bytes) else body.encode("utf-8")
+        handle = self.next_handle
+        self.next_handle += 1
+        self.open_handles[handle] = (status, body_bytes)
+        return handle
+
+    def HostGetContentHTTP(self, handle: int) -> ASString:
+        _, body_bytes = self.open_handles[handle]
+        return ASString(body_bytes)
+
+    def HostGetStatusHTTP(self, handle: int) -> int:
+        status, _ = self.open_handles[handle]
+        return status
+
+    def HostCloseHTTP(self, handle: int) -> None:
+        if handle not in self.open_handles:
+            raise AssertionError(f"HostCloseHTTP called on invalid/already-closed handle {handle}")
+        del self.open_handles[handle]
+
+
+# =============================================================================
+# 4. AngelScript AST -> Python Transpiler
+# =============================================================================
+
+PRIMITIVE_TYPES = {"int", "double", "bool", "uintptr"}
+
+
+class Transpiler:
+    def __init__(self, globals_list: list[GlobalVar], funcs_list: list[FuncDef]):
+        self.globals_list = globals_list
+        self.funcs_list = funcs_list
+        self.global_types: dict[str, str] = {g.name: g.type_name for g in globals_list}
+        self.func_sigs: dict[str, FuncDef] = {f.name: f for f in funcs_list}
+        self._counter = 0
+
+    def _fresh(self, prefix: str) -> str:
+        self._counter += 1
+        return f"_{prefix}_{self._counter}"
+
+    def _default_expr_py(self, tname: str) -> str:
+        if tname == "string":
+            return "ASString()"
+        if tname == "array<string>":
+            return "ASArray()"
+        if tname == "int" or tname == "uintptr":
+            return "0"
+        if tname == "double":
+            return "0.0"
+        if tname == "bool":
+            return "False"
+        if tname == "JsonValue":
+            return "JsonValue()"
+        if tname == "JsonReader":
+            return "JsonReader()"
+        raise ValueError(f"Unknown type {tname}")
+
+    def _collect_boxed_locals(self, func: FuncDef) -> set[str]:
+        """Find primitive local/param names passed to &out or &inout params."""
+        boxed: set[str] = set()
+        for p in func.params:
+            if p.ref_mode in ("out", "inout") and p.type_name in PRIMITIVE_TYPES:
+                boxed.add(p.name)
+
+        def walk(node: Any) -> None:
+            if node is None:
+                return
+            if isinstance(node, Block):
+                for s in node.stmts:
+                    walk(s)
+            elif isinstance(node, VarDecl):
+                for _, init in node.decls:
+                    walk(init)
+            elif isinstance(node, IfStmt):
+                walk(node.cond)
+                walk(node.then_branch)
+                walk(node.else_branch)
+            elif isinstance(node, WhileStmt):
+                walk(node.cond)
+                walk(node.body)
+            elif isinstance(node, ForStmt):
+                walk(node.init)
+                walk(node.cond)
+                walk(node.step)
+                walk(node.body)
+            elif isinstance(node, ReturnStmt):
+                walk(node.expr)
+            elif isinstance(node, ExprStmt):
+                walk(node.expr)
+            elif isinstance(node, CallExpr):
+                sig = self.func_sigs.get(node.name)
+                if sig is not None:
+                    for arg, param in zip(node.args, sig.params):
+                        if (
+                            param.ref_mode in ("out", "inout")
+                            and param.type_name in PRIMITIVE_TYPES
+                            and isinstance(arg, Ident)
+                        ):
+                            boxed.add(arg.name)
+                for a in node.args:
+                    walk(a)
+            elif isinstance(node, MethodCallExpr):
+                walk(node.obj)
+                for a in node.args:
+                    walk(a)
+            elif isinstance(node, (BinaryOp, AssignOp)):
+                walk(node.left if isinstance(node, BinaryOp) else node.target)
+                walk(node.right if isinstance(node, BinaryOp) else node.value)
+            elif isinstance(node, UnaryOp):
+                walk(node.expr)
+            elif isinstance(node, TernaryOp):
+                walk(node.cond)
+                walk(node.then_expr)
+                walk(node.else_expr)
+            elif isinstance(node, IndexExpr):
+                walk(node.obj)
+                walk(node.index)
+            elif isinstance(node, PostOp):
+                walk(node.target)
+            elif isinstance(node, ArrayLit):
+                for it in node.items:
+                    walk(it)
+
+        walk(func.body)
+        return boxed
+
+    def _collect_local_names(self, func: FuncDef) -> set[str]:
+        names: set[str] = {p.name for p in func.params}
+
+        def walk(node: Any) -> None:
+            if node is None:
+                return
+            if isinstance(node, Block):
+                for s in node.stmts:
+                    walk(s)
+            elif isinstance(node, VarDecl):
+                for vname, _ in node.decls:
+                    names.add(vname)
+            elif isinstance(node, IfStmt):
+                walk(node.then_branch)
+                walk(node.else_branch)
+            elif isinstance(node, WhileStmt):
+                walk(node.body)
+            elif isinstance(node, ForStmt):
+                walk(node.init)
+                walk(node.body)
+
+        walk(func.body)
+        return names
+
+    def emit_module(self) -> str:
+        lines: list[str] = []
+        lines.append("def _init_globals():")
+        for g in self.globals_list:
+            lines.append(f"    global {g.name}")
+        for g in self.globals_list:
+            if g.init_expr is None:
+                rhs = self._default_expr_py(g.type_name)
+            elif g.type_name == "array<string>" and isinstance(g.init_expr, ArrayLit):
+                items = ", ".join(self._emit_expr(it, [], set()) for it in g.init_expr.items)
+                rhs = f"ASArray([{items}])"
+            elif g.type_name == "string":
+                rhs = f"ASString.from_val({self._emit_expr(g.init_expr, [], set())})"
+            else:
+                rhs = self._emit_expr(g.init_expr, [], set())
+            lines.append(f"    {g.name} = {rhs}")
+        lines.append("")
+        lines.append("_init_globals()")
+        lines.append("")
+
+        for func in self.funcs_list:
+            lines.extend(self._emit_func(func))
+            lines.append("")
+
+        return "\n".join(lines)
+
+    def _lookup(self, name: str, scopes: list[dict[str, tuple[str, str]]]) -> tuple[str, str, bool]:
+        """Returns (py_name, type_name, is_local)."""
+        for scope in reversed(scopes):
+            if name in scope:
+                py_name, tname = scope[name]
+                return py_name, tname, True
+        if name in self.global_types:
+            return name, self.global_types[name], False
+        return name, "", False
+
+    def _emit_func(self, func: FuncDef) -> list[str]:
+        boxed = self._collect_boxed_locals(func)
+        local_names = self._collect_local_names(func)
+        used_globals = [g.name for g in self.globals_list if g.name not in local_names]
+
+        param_parts: list[str] = []
+        root_scope: dict[str, tuple[str, str]] = {}
+        for p in func.params:
+            root_scope[p.name] = (p.name, p.type_name)
+            if p.default_expr is not None:
+                default_py = self._emit_expr(p.default_expr, [], set())
+                param_parts.append(f"{p.name}={default_py}")
+            else:
+                param_parts.append(p.name)
+
+        lines: list[str] = [f"def {func.name}({', '.join(param_parts)}):"]
+        if used_globals:
+            lines.append(f"    global {', '.join(used_globals)}")
+
+        # Parameter value-copy / normalization semantics
+        for p in func.params:
+            if p.type_name == "string":
+                if p.ref_mode in ("out", "inout") or (
+                    func.name == "Translate"
+                    and p.ref_mode == "in"
+                    and p.name in ("SrcLang", "DstLang")
+                ):
+                    lines.append(
+                        f"    if not isinstance({p.name}, ASString): {p.name} = ASString.from_val({p.name})"
+                    )
+                else:
+                    lines.append(f"    {p.name} = ASString.from_val({p.name})")
+            elif p.type_name == "array<string>" and p.ref_mode == "":
+                lines.append(f"    {p.name} = {p.name}.copy()")
+            elif p.type_name in PRIMITIVE_TYPES and p.ref_mode in ("out", "inout"):
+                lines.append(f"    if not isinstance({p.name}, Box): {p.name} = Box({p.name})")
+
+        scopes = [root_scope]
+        body_lines = self._emit_block_stmts(func.body, scopes, boxed, func.ret_type, indent=1)
+        if not body_lines:
+            body_lines = ["    pass"]
+        lines.extend(body_lines)
+        return lines
+
+    def _emit_block_stmts(
+        self,
+        block: Block,
+        scopes: list[dict[str, tuple[str, str]]],
+        boxed: set[str],
+        ret_type: str,
+        indent: int,
+    ) -> list[str]:
+        scopes.append({})
+        out: list[str] = []
+        for stmt in block.stmts:
+            out.extend(self._emit_stmt(stmt, scopes, boxed, ret_type, indent))
+        scopes.pop()
+        return out
+
+    def _declare_local(
+        self,
+        vname: str,
+        tname: str,
+        scopes: list[dict[str, tuple[str, str]]],
+    ) -> str:
+        # Mangle if name already exists in an enclosing local scope
+        exists_outer = any(vname in sc for sc in scopes)
+        py_name = self._fresh(vname) if exists_outer else vname
+        scopes[-1][vname] = (py_name, tname)
+        return py_name
+
+    def _emit_stmt(
+        self,
+        stmt: Any,
+        scopes: list[dict[str, tuple[str, str]]],
+        boxed: set[str],
+        ret_type: str,
+        indent: int,
+    ) -> list[str]:
+        pad = "    " * indent
+
+        if isinstance(stmt, Block):
+            return self._emit_block_stmts(stmt, scopes, boxed, ret_type, indent)
+
+        if isinstance(stmt, VarDecl):
+            out: list[str] = []
+            for vname, init in stmt.decls:
+                # Evaluate initializer BEFORE registering name in current scope
+                if init is None:
+                    rhs = self._default_expr_py(stmt.type_name)
+                elif stmt.type_name == "string":
+                    rhs = f"ASString.from_val({self._emit_expr(init, scopes, boxed)})"
+                elif stmt.type_name == "array<string>":
+                    if isinstance(init, ArrayLit):
+                        items = ", ".join(self._emit_expr(it, scopes, boxed) for it in init.items)
+                        rhs = f"ASArray([{items}])"
+                    else:
+                        rhs = f"({self._emit_expr(init, scopes, boxed)}).copy()"
+                else:
+                    rhs = self._emit_expr(init, scopes, boxed)
+
+                py_name = self._declare_local(vname, stmt.type_name, scopes)
+                if vname in boxed and stmt.type_name in PRIMITIVE_TYPES:
+                    out.append(f"{pad}{py_name} = Box({rhs})")
+                else:
+                    out.append(f"{pad}{py_name} = {rhs}")
+            return out
+
+        if isinstance(stmt, IfStmt):
+            cond_py = self._emit_expr(stmt.cond, scopes, boxed)
+            out = [f"{pad}if {cond_py}:"]
+            then_lines = self._emit_stmt(stmt.then_branch, scopes, boxed, ret_type, indent + 1)
+            out.extend(then_lines or [f"{pad}    pass"])
+            if stmt.else_branch is not None:
+                out.append(f"{pad}else:")
+                else_lines = self._emit_stmt(stmt.else_branch, scopes, boxed, ret_type, indent + 1)
+                out.extend(else_lines or [f"{pad}    pass"])
+            return out
+
+        if isinstance(stmt, WhileStmt):
+            cond_py = self._emit_expr(stmt.cond, scopes, boxed)
+            out = [f"{pad}while {cond_py}:"]
+            body_lines = self._emit_stmt(stmt.body, scopes, boxed, ret_type, indent + 1)
+            out.extend(body_lines or [f"{pad}    pass"])
+            return out
+
+        if isinstance(stmt, ForStmt):
+            scopes.append({})
+            out: list[str] = []
+            if stmt.init is not None:
+                out.extend(self._emit_stmt(stmt.init, scopes, boxed, ret_type, indent))
+            first_flag = self._fresh("for_first")
+            out.append(f"{pad}{first_flag} = True")
+            out.append(f"{pad}while True:")
+            out.append(f"{pad}    if {first_flag}:")
+            out.append(f"{pad}        {first_flag} = False")
+            out.append(f"{pad}    else:")
+            if stmt.step is not None:
+                out.extend(self._emit_expr_stmt(stmt.step, scopes, boxed, indent + 2))
+            else:
+                out.append(f"{pad}        pass")
+            if stmt.cond is not None:
+                cond_py = self._emit_expr(stmt.cond, scopes, boxed)
+                out.append(f"{pad}    if not ({cond_py}):")
+                out.append(f"{pad}        break")
+            body_lines = self._emit_stmt(stmt.body, scopes, boxed, ret_type, indent + 1)
+            out.extend(body_lines or [f"{pad}    pass"])
+            scopes.pop()
+            return out
+
+        if isinstance(stmt, ReturnStmt):
+            if stmt.expr is None:
+                return [f"{pad}return"]
+            expr_py = self._emit_expr(stmt.expr, scopes, boxed)
+            if ret_type == "string":
+                return [f"{pad}return ASString.from_val({expr_py})"]
+            if ret_type == "array<string>":
+                return [f"{pad}return ({expr_py}).copy()"]
+            return [f"{pad}return {expr_py}"]
+
+        if isinstance(stmt, BreakStmt):
+            return [f"{pad}break"]
+
+        if isinstance(stmt, ContinueStmt):
+            return [f"{pad}continue"]
+
+        if isinstance(stmt, ExprStmt):
+            return self._emit_expr_stmt(stmt.expr, scopes, boxed, indent)
+
+        raise ValueError(f"Unsupported statement {stmt}")
+
+    def _emit_expr_stmt(
+        self,
+        expr: Any,
+        scopes: list[dict[str, tuple[str, str]]],
+        boxed: set[str],
+        indent: int,
+    ) -> list[str]:
+        pad = "    " * indent
+        if isinstance(expr, PostOp):
+            assert isinstance(expr.target, Ident)
+            py_name, tname, is_local = self._lookup(expr.target.name, scopes)
+            lhs = f"{py_name}.v" if (is_local and expr.target.name in boxed and tname in PRIMITIVE_TYPES) else py_name
+            delta = "+= 1" if expr.op == "++" else "-= 1"
+            return [f"{pad}{lhs} {delta}"]
+
+        if isinstance(expr, AssignOp):
+            rhs = self._emit_expr(expr.value, scopes, boxed)
+            if isinstance(expr.target, Ident):
+                py_name, tname, is_local = self._lookup(expr.target.name, scopes)
+                if tname == "string":
+                    if expr.op == "=":
+                        return [f"{pad}{py_name}.set({rhs})"]
+                    if expr.op == "+=":
+                        return [f"{pad}{py_name} += {rhs}"]
+                if tname == "array<string>" and expr.op == "=":
+                    return [f"{pad}{py_name} = ({rhs}).copy()"]
+                lhs = f"{py_name}.v" if (is_local and expr.target.name in boxed and tname in PRIMITIVE_TYPES) else py_name
+                return [f"{pad}{lhs} {expr.op} {rhs}"]
+            if isinstance(expr.target, IndexExpr):
+                obj_py = self._emit_expr(expr.target.obj, scopes, boxed)
+                idx_py = self._emit_expr(expr.target.index, scopes, boxed)
+                return [f"{pad}{obj_py}[{idx_py}] {expr.op} {rhs}"]
+            raise ValueError(f"Unsupported assignment target {expr.target}")
+
+        return [f"{pad}{self._emit_expr(expr, scopes, boxed)}"]
+
+    def _emit_expr(
+        self,
+        expr: Any,
+        scopes: list[dict[str, tuple[str, str]]],
+        boxed: set[str],
+    ) -> str:
+        if isinstance(expr, LitInt):
+            return repr(expr.value)
+        if isinstance(expr, LitFloat):
+            return repr(expr.value)
+        if isinstance(expr, LitBool):
+            return "True" if expr.value else "False"
+        if isinstance(expr, LitStr):
+            return f"ASString({expr.value!r})"
+        if isinstance(expr, Ident):
+            py_name, tname, is_local = self._lookup(expr.name, scopes)
+            if is_local and expr.name in boxed and tname in PRIMITIVE_TYPES:
+                return f"{py_name}.v"
+            return py_name
+        if isinstance(expr, UnaryOp):
+            inner = self._emit_expr(expr.expr, scopes, boxed)
+            if expr.op == "!":
+                return f"(not ({inner}))"
+            return f"({expr.op}({inner}))"
+        if isinstance(expr, BinaryOp):
+            l_py = self._emit_expr(expr.left, scopes, boxed)
+            r_py = self._emit_expr(expr.right, scopes, boxed)
+            op = "and" if expr.op == "&&" else "or" if expr.op == "||" else expr.op
+            return f"({l_py} {op} {r_py})"
+        if isinstance(expr, TernaryOp):
+            c_py = self._emit_expr(expr.cond, scopes, boxed)
+            t_py = self._emit_expr(expr.then_expr, scopes, boxed)
+            e_py = self._emit_expr(expr.else_expr, scopes, boxed)
+            return f"({t_py} if ({c_py}) else {e_py})"
+        if isinstance(expr, IndexExpr):
+            obj_py = self._emit_expr(expr.obj, scopes, boxed)
+            idx_py = self._emit_expr(expr.index, scopes, boxed)
+            return f"{obj_py}[{idx_py}]"
+        if isinstance(expr, MethodCallExpr):
+            obj_py = self._emit_expr(expr.obj, scopes, boxed)
+            args_py = ", ".join(self._emit_expr(a, scopes, boxed) for a in expr.args)
+            return f"{obj_py}.{expr.method}({args_py})"
+        if isinstance(expr, CallExpr):
+            sig = self.func_sigs.get(expr.name)
+            arg_parts: list[str] = []
+            for idx, a in enumerate(expr.args):
+                if (
+                    sig is not None
+                    and idx < len(sig.params)
+                    and sig.params[idx].ref_mode in ("out", "inout")
+                    and sig.params[idx].type_name in PRIMITIVE_TYPES
+                    and isinstance(a, Ident)
+                ):
+                    py_name, _, _ = self._lookup(a.name, scopes)
+                    arg_parts.append(py_name)  # pass Box directly
+                else:
+                    arg_parts.append(self._emit_expr(a, scopes, boxed))
+            return f"{expr.name}({', '.join(arg_parts)})"
+        raise ValueError(f"Unsupported expression {expr}")
+
+
+class ASModule:
+    """Loaded, executable AngelScript module with resettable globals and Host mock."""
+
+    def __init__(self, globals_list: list[GlobalVar], funcs_list: list[FuncDef]):
+        self.host = HostMock()
+        self.ns: dict[str, Any] = {
+            "ASString": ASString,
+            "ASArray": ASArray,
+            "JsonValue": JsonValue,
+            "JsonReader": JsonReader,
+            "Box": Box,
+            "formatInt": _format_int,
+            "HostIncTimeOut": self.host.HostIncTimeOut,
+            "HostOpenConsole": self.host.HostOpenConsole,
+            "HostUrlEncode": self.host.HostUrlEncode,
+            "HostOpenHTTP": self.host.HostOpenHTTP,
+            "HostGetContentHTTP": self.host.HostGetContentHTTP,
+            "HostGetStatusHTTP": self.host.HostGetStatusHTTP,
+            "HostCloseHTTP": self.host.HostCloseHTTP,
+        }
+        py_src = Transpiler(globals_list, funcs_list).emit_module()
+        exec(compile(py_src, str(AS_PATH), "exec"), self.ns)
+
+    def reset(self) -> None:
+        self.ns["_init_globals"]()
+        self.host.reset()
+
+    def get(self, name: str) -> Any:
+        return self.ns[name]
+
+    def set_str(self, name: str, value: str | bytes) -> None:
+        self.ns[name].set(value)
+
+    def set_val(self, name: str, value: Any) -> None:
+        self.ns[name] = value
+
+    def call(self, name: str, *args: Any) -> Any:
+        return self.ns[name](*args)
+
+
+# =============================================================================
+# 5. Test Runner Harness
+# =============================================================================
+
+class TestRunner:
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+        self.failures: list[tuple[str, str]] = []
+
+    def check(self, name: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+            self.passed += 1
+            print(f"  [PASS] {name}")
+        except Exception as exc:
+            self.failed += 1
+            msg = f"{type(exc).__name__}: {exc}"
+            self.failures.append((name, msg))
+            print(f"  [FAIL] {name} -> {msg}")
+
+
+# =============================================================================
+# 6. Static Invariants Suite
+# =============================================================================
+
+def _walk_ast(node: Any, visitor: Callable[[Any], None]) -> None:
+    if node is None:
+        return
+    visitor(node)
+    if isinstance(node, Block):
+        for s in node.stmts:
+            _walk_ast(s, visitor)
+    elif isinstance(node, VarDecl):
+        for _, init in node.decls:
+            _walk_ast(init, visitor)
+    elif isinstance(node, IfStmt):
+        _walk_ast(node.cond, visitor)
+        _walk_ast(node.then_branch, visitor)
+        _walk_ast(node.else_branch, visitor)
+    elif isinstance(node, WhileStmt):
+        _walk_ast(node.cond, visitor)
+        _walk_ast(node.body, visitor)
+    elif isinstance(node, ForStmt):
+        _walk_ast(node.init, visitor)
+        _walk_ast(node.cond, visitor)
+        _walk_ast(node.step, visitor)
+        _walk_ast(node.body, visitor)
+    elif isinstance(node, ReturnStmt):
+        _walk_ast(node.expr, visitor)
+    elif isinstance(node, ExprStmt):
+        _walk_ast(node.expr, visitor)
+    elif isinstance(node, UnaryOp):
+        _walk_ast(node.expr, visitor)
+    elif isinstance(node, BinaryOp):
+        _walk_ast(node.left, visitor)
+        _walk_ast(node.right, visitor)
+    elif isinstance(node, TernaryOp):
+        _walk_ast(node.cond, visitor)
+        _walk_ast(node.then_expr, visitor)
+        _walk_ast(node.else_expr, visitor)
+    elif isinstance(node, AssignOp):
+        _walk_ast(node.target, visitor)
+        _walk_ast(node.value, visitor)
+    elif isinstance(node, PostOp):
+        _walk_ast(node.target, visitor)
+    elif isinstance(node, CallExpr):
+        for a in node.args:
+            _walk_ast(a, visitor)
+    elif isinstance(node, MethodCallExpr):
+        _walk_ast(node.obj, visitor)
+        for a in node.args:
+            _walk_ast(a, visitor)
+    elif isinstance(node, IndexExpr):
+        _walk_ast(node.obj, visitor)
+        _walk_ast(node.index, visitor)
+    elif isinstance(node, ArrayLit):
+        for it in node.items:
+            _walk_ast(it, visitor)
+
+
+def _extract_readme_config(path: Path) -> dict[str, tuple[str, str]]:
+    text = path.read_text(encoding="utf-8")
+    m = re.search(r"```angelscript\s*\r?\n(.*?)```", text, re.DOTALL)
+    assert m is not None, f"Could not find ```angelscript config block in {path.name}"
+    cfg: dict[str, tuple[str, str]] = {}
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not line or line.startswith("//"):
+            continue
+        dm = re.fullmatch(r"(string|bool|int|double)\s+([A-Za-z_]\w*)\s*=\s*(.+);", line)
+        assert dm is not None, f"Unexpected config line in {path.name}: {line!r}"
+        cfg[dm.group(2)] = (dm.group(1), dm.group(3).strip())
+    return cfg
+
+
+def run_static_checks(
+    runner: TestRunner,
+    raw_bytes: bytes,
+    source_text: str,
+    tokens: list[Token],
+    globals_list: list[GlobalVar],
+    funcs_list: list[FuncDef],
+) -> None:
+    print("=== Static Invariants on SubtitleTranslate - LM Studio.as ===")
+
+    global_map = {g.name: g for g in globals_list}
+    func_map = {f.name: f for f in funcs_list}
+
+    def check_bom_and_utf8() -> None:
+        assert raw_bytes.startswith(b"\xef\xbb\xbf"), "File must start with UTF-8 BOM (EF BB BF)"
+        decoded = raw_bytes[3:].decode("utf-8")
+        assert len(decoded) > 0
+
+    def check_pure_crlf() -> None:
+        stripped = raw_bytes.replace(b"\r\n", b"")
+        bare_lf = stripped.count(b"\n")
+        bare_cr = stripped.count(b"\r")
+        assert bare_lf == 0 and bare_cr == 0, f"Expected pure CRLF, found bare LF={bare_lf}, bare CR={bare_cr}"
+
+    def check_forbidden_apis() -> None:
+        # Check code tokens (comments & strings stripped by lexer)
+        forbidden_idents = {"MakeLower", "uint8", "resize", "removeLast"}
+        found_toks = [(t.value, t.line) for t in tokens if t.kind in ("IDENT", "KW") and t.value in forbidden_idents]
+        assert not found_toks, f"Forbidden tokens in code: {found_toks}"
+        # Also verify raw file text
+        for pat in (r"\.MakeLower\s*\(", r"\buint8\b", r"\.resize\s*\(", r"\.removeLast\s*\("):
+            m = re.search(pat, source_text)
+            assert m is None, f"Forbidden pattern {pat!r} found in raw text at offset {m.start()}"
+
+    def check_balanced_delimiters() -> None:
+        pairs = {"{": "}", "(": ")", "[": "]"}
+        closing = {v: k for k, v in pairs.items()}
+        stack: list[tuple[str, int]] = []
+        for t in tokens:
+            if t.kind != "OP":
+                continue
+            if t.value in pairs:
+                stack.append((t.value, t.line))
+            elif t.value in closing:
+                assert stack, f"Unmatched {t.value!r} at line {t.line}"
+                open_ch, open_line = stack.pop()
+                assert open_ch == closing[t.value], (
+                    f"Mismatched {open_ch!r} (line {open_line}) closed by {t.value!r} (line {t.line})"
+                )
+        assert not stack, f"Unclosed delimiters: {stack}"
+
+    def check_no_string_indexing() -> None:
+        global_types = {g.name: g.type_name for g in globals_list}
+        func_ret_types = {f.name: f.ret_type for f in funcs_list}
+        bad: list[tuple[str, int, str]] = []
+
+        def infer_type(expr: Any, env: dict[str, str]) -> str:
+            if isinstance(expr, Ident):
+                return env.get(expr.name, global_types.get(expr.name, "unknown"))
+            if isinstance(expr, LitStr):
+                return "string"
+            if isinstance(expr, CallExpr):
+                return func_ret_types.get(expr.name, "unknown")
+            if isinstance(expr, MethodCallExpr):
+                if expr.method == "getKeys":
+                    return "array<string>"
+                if expr.method in ("substr", "Right", "asString"):
+                    return "string"
+                return "unknown"
+            if isinstance(expr, IndexExpr):
+                ot = infer_type(expr.obj, env)
+                if ot == "array<string>":
+                    return "string"
+                if ot == "JsonValue":
+                    return "JsonValue"
+                return "unknown"
+            return "unknown"
+
+        def walk_stmt(node: Any, env: dict[str, str], fname: str) -> None:
+            if node is None:
+                return
+            if isinstance(node, Block):
+                sub = dict(env)
+                for s in node.stmts:
+                    walk_stmt(s, sub, fname)
+            elif isinstance(node, VarDecl):
+                for vname, init in node.decls:
+                    walk_expr(init, env, fname)
+                    env[vname] = node.type_name
+            elif isinstance(node, IfStmt):
+                walk_expr(node.cond, env, fname)
+                walk_stmt(node.then_branch, dict(env), fname)
+                walk_stmt(node.else_branch, dict(env), fname)
+            elif isinstance(node, WhileStmt):
+                walk_expr(node.cond, env, fname)
+                walk_stmt(node.body, dict(env), fname)
+            elif isinstance(node, ForStmt):
+                sub = dict(env)
+                walk_stmt(node.init, sub, fname)
+                walk_expr(node.cond, sub, fname)
+                walk_expr(node.step, sub, fname)
+                walk_stmt(node.body, sub, fname)
+            elif isinstance(node, ReturnStmt):
+                walk_expr(node.expr, env, fname)
+            elif isinstance(node, ExprStmt):
+                walk_expr(node.expr, env, fname)
+
+        def walk_expr(node: Any, env: dict[str, str], fname: str) -> None:
+            if node is None:
+                return
+            if isinstance(node, IndexExpr):
+                t = infer_type(node.obj, env)
+                if t not in ("array<string>", "JsonValue"):
+                    bad.append((fname, node.line, t))
+                walk_expr(node.obj, env, fname)
+                walk_expr(node.index, env, fname)
+            elif isinstance(node, BinaryOp):
+                walk_expr(node.left, env, fname)
+                walk_expr(node.right, env, fname)
+            elif isinstance(node, AssignOp):
+                walk_expr(node.target, env, fname)
+                walk_expr(node.value, env, fname)
+            elif isinstance(node, UnaryOp):
+                walk_expr(node.expr, env, fname)
+            elif isinstance(node, TernaryOp):
+                walk_expr(node.cond, env, fname)
+                walk_expr(node.then_expr, env, fname)
+                walk_expr(node.else_expr, env, fname)
+            elif isinstance(node, CallExpr):
+                for a in node.args:
+                    walk_expr(a, env, fname)
+            elif isinstance(node, MethodCallExpr):
+                walk_expr(node.obj, env, fname)
+                for a in node.args:
+                    walk_expr(a, env, fname)
+            elif isinstance(node, PostOp):
+                walk_expr(node.target, env, fname)
+
+        for f in funcs_list:
+            env = {p.name: p.type_name for p in f.params}
+            walk_stmt(f.body, env, f.name)
+
+        assert not bad, f"Non-array/JsonValue indexing detected (possible string indexing): {bad}"
+
+    def check_potplayer_callbacks() -> None:
+        expected = {
+            "GetTitle": ("string", []),
+            "GetVersion": ("string", []),
+            "GetDesc": ("string", []),
+            "GetLoginTitle": ("string", []),
+            "GetLoginDesc": ("string", []),
+            "GetUserText": ("string", []),
+            "GetPasswordText": ("string", []),
+            "ServerLogin": ("string", [("string", ""), ("string", "")]),
+            "ServerLogout": ("void", []),
+            "OnFinalize": ("void", []),
+            "GetSrcLangs": ("array<string>", []),
+            "GetDstLangs": ("array<string>", []),
+            "Translate": ("string", [("string", ""), ("string", "in"), ("string", "in")]),
+        }
+        for name, (ret_t, params) in expected.items():
+            assert name in func_map, f"Missing PotPlayer callback: {name}"
+            f = func_map[name]
+            assert f.ret_type == ret_t, f"{name} return type is {f.ret_type!r}, expected {ret_t!r}"
+            got_params = [(p.type_name, p.ref_mode) for p in f.params]
+            assert got_params == params, f"{name} params are {got_params}, expected {params}"
+
+    def check_stream_false() -> None:
+        f = func_map["BuildPostBody"]
+        found = False
+
+        def visit(node: Any) -> None:
+            nonlocal found
+            if isinstance(node, LitStr) and b'"stream": false' in node.value:
+                found = True
+
+        _walk_ast(f.body, visit)
+        assert found, '"stream": false not found in BuildPostBody'
+
+    def check_http_handle_balance() -> None:
+        f = func_map["SendTranslationRequest"]
+        open_calls: list[CallExpr] = []
+        close_calls: list[CallExpr] = []
+
+        def visit(node: Any) -> None:
+            if isinstance(node, CallExpr):
+                if node.name == "HostOpenHTTP":
+                    open_calls.append(node)
+                elif node.name == "HostCloseHTTP":
+                    close_calls.append(node)
+
+        _walk_ast(f.body, visit)
+        assert len(open_calls) == 1, f"Expected 1 HostOpenHTTP call, found {len(open_calls)}"
+        assert len(open_calls[0].args) == 5, "HostOpenHTTP must take 5 arguments"
+        assert isinstance(open_calls[0].args[4], LitBool) and open_calls[0].args[4].value is True, (
+            "HostOpenHTTP 5th argument (NoCookie) must be literal true"
+        )
+        assert len(close_calls) == 1, f"Expected 1 HostCloseHTTP call, found {len(close_calls)}"
+
+        # Verify top-level statement sequence: open -> if (http == 0) return -> get content/status -> close
+        stmts = f.body.stmts
+        open_idx = -1
+        guard_idx = -1
+        close_idx = -1
+        for idx, st in enumerate(stmts):
+            if isinstance(st, VarDecl) and any(
+                v == "http" and isinstance(init, CallExpr) and init.name == "HostOpenHTTP"
+                for v, init in st.decls
+            ):
+                open_idx = idx
+            elif (
+                open_idx >= 0
+                and guard_idx < 0
+                and isinstance(st, IfStmt)
+                and isinstance(st.cond, BinaryOp)
+                and st.cond.op == "=="
+                and isinstance(st.cond.left, Ident)
+                and st.cond.left.name == "http"
+                and isinstance(st.cond.right, LitInt)
+                and st.cond.right.value == 0
+            ):
+                guard_idx = idx
+            elif (
+                isinstance(st, ExprStmt)
+                and isinstance(st.expr, CallExpr)
+                and st.expr.name == "HostCloseHTTP"
+            ):
+                close_idx = idx
+
+        assert 0 <= open_idx < guard_idx < close_idx, (
+            f"Unexpected handle lifecycle order: open={open_idx}, guard={guard_idx}, close={close_idx}"
+        )
+        # Ensure no ReturnStmt exists between guard_idx+1 and close_idx
+        early_returns: list[Any] = []
+        for st in stmts[guard_idx + 1:close_idx]:
+            _walk_ast(st, lambda n: early_returns.append(n) if isinstance(n, ReturnStmt) else None)
+        assert not early_returns, "Found early return between HostOpenHTTP guard and HostCloseHTTP!"
+
+    def check_on_finalize() -> None:
+        f = func_map["OnFinalize"]
+        calls: list[str] = []
+        _walk_ast(f.body, lambda n: calls.append(n.name) if isinstance(n, CallExpr) else None)
+        assert "ServerLogout" in calls, "OnFinalize() must call ServerLogout()"
+
+    def check_protection_tokens() -> None:
+        g = global_map["ProtectionTokens"]
+        assert isinstance(g.init_expr, ArrayLit), "ProtectionTokens must be an array literal"
+        vals = [it.value.decode("ascii") for it in g.init_expr.items if isinstance(it, LitStr)]
+        assert len(vals) == 128, f"Expected 128 ProtectionTokens, got {len(vals)}"
+        assert len(set(vals)) == 128, "ProtectionTokens contains duplicate entries"
+        for tok in vals:
+            assert re.fullmatch(r"__POT_TAG_[A-Z]+__", tok), f"Invalid protection token format: {tok!r}"
+
+    def check_is_ascii_vchar() -> None:
+        f = func_map["IsAsciiVChar"]
+        lits: list[bytes] = []
+        _walk_ast(f.body, lambda n: lits.append(n.value) if isinstance(n, LitStr) else None)
+        assert len(lits) == 1, f"Expected 1 string literal in IsAsciiVChar, got {len(lits)}"
+        vchars = lits[0]
+        expected_bytes = bytes(range(0x21, 0x7F))
+        assert len(vchars) == 94, f"Expected 94 bytes in IsAsciiVChar, got {len(vchars)}"
+        assert set(vchars) == set(expected_bytes), "IsAsciiVChar byte set does not match 0x21..0x7E"
+        assert vchars == expected_bytes, "IsAsciiVChar bytes should match exact ordered 0x21..0x7E"
+
+    def check_high_hex_escapes() -> None:
+        for t in tokens:
+            if t.kind != "STR":
+                continue
+            hex_matches = re.findall(r"\\x([0-9A-Fa-f]{2})", t.raw)
+            has_high = any(int(h, 16) >= 0x80 for h in hex_matches)
+            if has_high:
+                assert t.raw == r'"\xEF\xBB\xBF"' and t.value == b"\xef\xbb\xbf", (
+                    f"High hex escape outside UTF-8 BOM literal at line {t.line}: {t.raw}"
+                )
+
+    def check_readme_config_sync() -> None:
+        config_names = [
+            "DefaultBaseUrl",
+            "DefaultModel",
+            "RequestTemperature",
+            "RequestMaxTokens",
+            "RequestTopP",
+            "RequestFrequencyPenalty",
+            "RequestPresencePenalty",
+            "EnableRequestTimeout",
+            "RequestTimeoutMs",
+            "DebugMode",
+            "ProtectSubtitleMarkup",
+            "EnableQualityRetry",
+            "MaxQualityRetries",
+            "EnableSubtitleCache",
+            "MaxCacheItems",
+        ]
+        as_cfg: dict[str, tuple[str, str]] = {}
+        for name in config_names:
+            assert name in global_map, f"Missing config global {name} in .as"
+            g = global_map[name]
+            if isinstance(g.init_expr, LitStr):
+                val_str = g.init_expr.raw
+            elif isinstance(g.init_expr, LitBool):
+                val_str = "true" if g.init_expr.value else "false"
+            elif isinstance(g.init_expr, LitInt):
+                val_str = str(g.init_expr.value)
+            elif isinstance(g.init_expr, LitFloat):
+                val_str = str(g.init_expr.value)
+            else:
+                raise AssertionError(f"Unexpected initializer for {name}: {g.init_expr}")
+            as_cfg[name] = (g.type_name, val_str)
+
+        en_cfg = _extract_readme_config(README_EN_PATH)
+        ko_cfg = _extract_readme_config(README_KO_PATH)
+        assert en_cfg == as_cfg, f"README.md config mismatch:\n  README.md: {en_cfg}\n  .as:       {as_cfg}"
+        assert ko_cfg == as_cfg, f"README.ko.md config mismatch:\n  README.ko.md: {ko_cfg}\n  .as:          {as_cfg}"
+
+    def check_send_request_no_normalize() -> None:
+        f = func_map["SendTranslationRequest"]
+        calls: list[str] = []
+        _walk_ast(f.body, lambda n: calls.append(n.name) if isinstance(n, CallExpr) else None)
+        assert "NormalizeBaseUrl" not in calls, (
+            "SendTranslationRequest must NOT call NormalizeBaseUrl (preserves /v1/v1 idempotency)"
+        )
+
+    def check_translate_guards() -> None:
+        f = func_map["Translate"]
+        has_dst_empty_guard = False
+        has_invalid_output_check = False
+        has_normalized_check = False
+
+        def visit(node: Any) -> None:
+            nonlocal has_dst_empty_guard, has_invalid_output_check, has_normalized_check
+            if (
+                isinstance(node, MethodCallExpr)
+                and node.method == "empty"
+                and isinstance(node.obj, Ident)
+                and node.obj.name == "safeDstLang"
+            ):
+                has_dst_empty_guard = True
+            if isinstance(node, CallExpr) and node.name == "IsInvalidCleanedOutput":
+                has_invalid_output_check = True
+            if isinstance(node, Ident) and node.name == "http_url_normalized":
+                has_normalized_check = True
+
+        _walk_ast(f.body, visit)
+        assert has_dst_empty_guard, "Translate must guard safeDstLang.empty()"
+        assert has_invalid_output_check, "Translate must check IsInvalidCleanedOutput"
+        assert has_normalized_check, "Translate must check http_url_normalized"
+
+        # Also verify ServerLogin & ServerLogout reset http_url_normalized
+        for fn_name in ("ServerLogin", "ServerLogout"):
+            assigned = False
+            def v2(node: Any) -> None:
+                nonlocal assigned
+                if (
+                    isinstance(node, AssignOp)
+                    and isinstance(node.target, Ident)
+                    and node.target.name == "http_url_normalized"
+                ):
+                    assigned = True
+            _walk_ast(func_map[fn_name].body, v2)
+            assert assigned, f"{fn_name} must update/reset http_url_normalized"
+
+    runner.check("UTF-8 with BOM (EF BB BF) and valid UTF-8", check_bom_and_utf8)
+    runner.check("Pure CRLF line endings (0 bare LF, 0 bare CR)", check_pure_crlf)
+    runner.check("Zero forbidden APIs (.MakeLower, uint8, .resize, .removeLast)", check_forbidden_apis)
+    runner.check("Lexer-aware balanced {}, (), []", check_balanced_delimiters)
+    runner.check("Zero string indexing (s[i] on string variables)", check_no_string_indexing)
+    runner.check("All required PotPlayer API callbacks and signatures", check_potplayer_callbacks)
+    runner.check('BuildPostBody includes "stream": false', check_stream_false)
+    runner.check("HostOpenHTTP(..., true) and balanced HostCloseHTTP", check_http_handle_balance)
+    runner.check("OnFinalize() calls ServerLogout()", check_on_finalize)
+    runner.check("ProtectionTokens has 128 unique __POT_TAG_*__ tokens", check_protection_tokens)
+    runner.check("IsAsciiVChar covers exact 94 bytes 0x21..0x7E", check_is_ascii_vchar)
+    runner.check("High hex escapes (\\x80..\\xFF) only in UTF-8 BOM literals", check_high_hex_escapes)
+    runner.check("README.md / README.ko.md / .as config defaults match", check_readme_config_sync)
+    runner.check("SendTranslationRequest does NOT call NormalizeBaseUrl", check_send_request_no_normalize)
+    runner.check("Translate guards safeDstLang.empty(), IsInvalidCleanedOutput, http_url_normalized", check_translate_guards)
+
+
+# =============================================================================
+# 7. Behavioral Verification Suite (Executes Transpiled .as Directly)
+# =============================================================================
+
+def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
+    print("\n=== Behavioral Verification (Live Transpiled AngelScript) ===")
+
+    def s(val: str | bytes) -> ASString:
+        return ASString(val)
+
+    def test_to_ascii_lower() -> None:
+        mod.reset()
+        assert mod.call("ToAsciiLower", s("ABCDEFGHIJKLMNOPQRSTUVWXYZ")).to_str() == "abcdefghijklmnopqrstuvwxyz"
+        # Exhaustive 256-byte check (ASCII A..Z lowered, all other bytes 0x00..0xFF untouched)
+        all_bytes = bytes(range(256))
+        expected_all = bytes(b + 32 if 0x41 <= b <= 0x5A else b for b in range(256))
+        assert mod.call("ToAsciiLower", s(all_bytes)).to_bytes() == expected_all
+        # Turkish locale safety: ASCII 'I' must become 'i', never 'ı' (U+0131)
+        prev_loc = locale.setlocale(locale.LC_CTYPE)
+        try:
+            try:
+                locale.setlocale(locale.LC_CTYPE, "Turkish_Turkey.1254")
+            except locale.Error:
+                pass
+            assert mod.call("ToAsciiLower", s("API_KEY_I")).to_str() == "api_key_i"
+        finally:
+            locale.setlocale(locale.LC_CTYPE, prev_loc)
+        # UTF-8 multi-byte characters untouched
+        utf8_sample = "İıÜÖÄ 한국어 日本語 🎬"
+        assert mod.call("ToAsciiLower", s("Hello " + utf8_sample)).to_str() == "hello " + utf8_sample
+
+    def test_sanitize_api_key_and_header() -> None:
+        mod.reset()
+        # Valid ASCII
+        assert mod.call("SanitizeApiKey", s("  sk-test_123!~  ")).to_str() == "sk-test_123!~"
+        all_vchars = bytes(range(0x21, 0x7F))
+        assert mod.call("SanitizeApiKey", s(all_vchars)).to_bytes() == all_vchars
+        assert mod.call("SanitizeHeaderValue", s("  Bearer sk-123  ")).to_str() == "Bearer sk-123"
+
+        # Rejected characters in API key
+        for bad in (
+            b"sk 123",
+            b"sk\r123",
+            b"sk\n123",
+            b"sk\x00123",
+            b"sk\xc2\xa0123",      # NBSP
+            b"sk\xe2\x80\x8b123",  # ZWSP
+            "sk-한글".encode("utf-8"),
+            b"",
+            b"   ",
+        ):
+            assert mod.call("SanitizeApiKey", s(bad)).to_bytes() == b"", f"Expected reject for {bad!r}"
+
+        # Rejected characters in Header value (spaces allowed inside, control/non-ASCII rejected)
+        for bad in (
+            b"val\r\nX-Evil: 1",
+            b"val\n123",
+            b"val\x00123",
+            b"val\xc2\xa0123",
+            b"val\xe2\x80\x8b123",
+            "val-한글".encode("utf-8"),
+            b"",
+            b"   ",
+        ):
+            assert mod.call("SanitizeHeaderValue", s(bad)).to_bytes() == b"", f"Expected header reject for {bad!r}"
+
+        # Length caps: 4096 for API key, 8192 for header value
+        assert mod.call("SanitizeApiKey", s("a" * 4096)).length() == 4096
+        assert mod.call("SanitizeApiKey", s("a" * 4097)).empty()
+        assert mod.call("SanitizeHeaderValue", s("a" * 8192)).length() == 8192
+        assert mod.call("SanitizeHeaderValue", s("a" * 8193)).empty()
+
+    def test_normalize_base_url() -> None:
+        mod.reset()
+        valid_cases = [
+            ("", "http://localhost:1234/"),
+            ("http://localhost:1234", "http://localhost:1234/"),
+            ("http://127.0.0.1:1234", "http://127.0.0.1:1234/"),
+            ("http://[::1]:1234", "http://[::1]:1234/"),
+            ("http://a/v1", "http://a/"),
+            ("http://123.local:1234", "http://123.local:1234/"),
+            ("http://lm1.local/v1", "http://lm1.local/"),
+            ("http://myserver-0x1:1234", "http://myserver-0x1:1234/"),
+            ("http://API.LOCAL:1234/V1/CHAT/COMPLETIONS", "http://api.local:1234/"),
+            ("https://example.com:443/proxy/v1/", "https://example.com:443/proxy/"),
+        ]
+        prev_loc = locale.setlocale(locale.LC_CTYPE)
+        try:
+            try:
+                locale.setlocale(locale.LC_CTYPE, "Turkish_Turkey.1254")
+            except locale.Error:
+                pass
+            for raw, expected in valid_cases:
+                got = mod.call("NormalizeBaseUrl", s(raw)).to_str()
+                assert got == expected, f"NormalizeBaseUrl({raw!r}) = {got!r}, expected {expected!r}"
+        finally:
+            locale.setlocale(locale.LC_CTYPE, prev_loc)
+
+        rejected_cases = [
+            "http://0x7f000001:1234",
+            "http://0x7f.0.0.1:1234",
+            "http://0177.0x0.0.1:1234",
+            "http://127.0.0.0x1:1234",
+            "http://0x7f.1",
+            "http://12345",
+            "http://127.1",
+            "http://0177.0.0.1",
+            "http://localhost/api%3fredirect=evil",
+            "http://localhost/api%23frag",
+            "http://localhost/api%2e%2e",
+            "http://localhost/api%ZZ",
+            "http://localhost/api%2",
+            "http://localhost/api%20",
+            "http://localhost/a//b",
+            "http://user:pass@localhost",
+            "ftp://localhost",
+            "http://localhost/" + ("a" * 2032),  # 2049 bytes > 2048
+            "http://localhost/../admin",
+            "http://localhost/./v1",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://localhost?foo=1",
+            "http://localhost#frag",
+            "http://localhost\\v1",
+        ]
+        for raw in rejected_cases:
+            got = mod.call("NormalizeBaseUrl", s(raw)).to_str()
+            assert got == "", f"NormalizeBaseUrl({raw!r}) should be rejected, got {got!r}"
+
+    def test_v1_v1_idempotency_end_to_end() -> None:
+        mod.reset()
+        login_res = mod.call("ServerLogin", s("http://host/v1/v1"), s("")).to_str()
+        assert login_res == "200 ok", f"Expected '200 ok', got {login_res!r}"
+        assert mod.get("http_url").to_str() == "http://host/v1/"
+        assert mod.get("http_url_normalized") is True
+
+        mod.host.queue_response(
+            200,
+            json.dumps({"choices": [{"message": {"content": "안녕하세요"}, "finish_reason": "stop"}]}),
+        )
+        out = mod.call("Translate", s("Hello"), s("English"), s("Korean")).to_str()
+        assert out == "안녕하세요", f"Unexpected Translate output: {out!r}"
+        assert len(mod.host.requests) == 1
+        assert mod.host.requests[0]["url"] == "http://host/v1/v1/chat/completions", (
+            f"Expected /v1/v1/chat/completions, got {mod.host.requests[0]['url']!r}"
+        )
+        assert mod.host.requests[0]["no_cookie"] is True
+        assert not mod.host.open_handles, "HTTP handle leak detected!"
+
+        # OnFinalize clears credentials, normalized flag, and cache
+        mod.call("OnFinalize")
+        assert mod.get("http_url").to_str() == ""
+        assert mod.get("http_url_normalized") is False
+        assert mod.get("api_key").to_str() == ""
+        assert mod.get("CacheKeys").size() == 0
+        assert mod.get("CacheValues").size() == 0
+
+    def test_options_and_server_login() -> None:
+        mod.reset()
+        assert mod.call("HasOption", s("API_KEY=sk-123"), s("api_key")) is True
+        assert mod.call("GetOptionValue", s("API_KEY=sk-123"), s("api_key")).to_str() == "sk-123"
+        assert mod.call("GetOptionValue", s("model=qwen;key=abc=="), s("model")).to_str() == "qwen"
+        assert mod.call("GetOptionValue", s("model=qwen;key=abc=="), s("key")).to_str() == "abc=="
+
+        # Empty model= must NOT be treated as a raw API key
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("model=")).to_str() == "200 ok"
+        assert mod.get("runtime_model").to_str() == ""
+        assert mod.get("api_key").to_str() == ""
+
+        # Plain text without recognized option name is treated as raw API key
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("raw-secret-token")).to_str() == "200 ok"
+        assert mod.get("api_key").to_str() == "raw-secret-token"
+
+        # Invalid API key fails login cleanly
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("key=bad key")).to_str() == "fail"
+        assert mod.get("http_url").to_str() == ""
+        assert mod.get("api_key").to_str() == ""
+
+    def test_json_numbers_and_post_body() -> None:
+        mod.reset()
+        # Signed penalties: -0 and -0.0 normalize to "0"
+        assert mod.call("SanitizeJsonNumber", s("-0"), s("0"), -2.0, 2.0).to_str() == "0"
+        assert mod.call("SanitizeJsonNumber", s("-0.0"), s("0"), -2.0, 2.0).to_str() == "0"
+        assert mod.call("SanitizeJsonNumber", s("-1.5"), s("0"), -2.0, 2.0).to_str() == "-1.5"
+        # Non-negative temperature / top_p: -0 / -0.0 fall back
+        assert mod.call("SanitizeJsonNumber", s("-0"), s("0.2"), 0.0, 2.0).to_str() == "0.2"
+        assert mod.call("SanitizeJsonNumber", s("-0.0"), s("0.9"), 0.0, 1.0).to_str() == "0.9"
+        # Out-of-range / malformed falls back
+        assert mod.call("SanitizeJsonNumber", s("9.9"), s("0.2"), 0.0, 2.0).to_str() == "0.2"
+        assert mod.call("SanitizeJsonNumber", s("01"), s("0.2"), 0.0, 2.0).to_str() == "0.2"
+
+        # BuildPostBody defaults
+        body_str = mod.call("BuildPostBody", s("sys"), s("hello")).to_str()
+        payload = json.loads(body_str)
+        assert payload["stream"] is False
+        assert payload["max_tokens"] == 4096
+        assert "max_completion_tokens" not in payload
+        assert payload["temperature"] == 0.2
+        assert payload["top_p"] == 0.9
+        assert payload["frequency_penalty"] == 0
+        assert payload["presence_penalty"] == 0
+
+        # Empty sampling fields omit key; invalid non-empty falls back; -0.0 -> 0
+        mod.set_str("RequestTemperature", "")
+        mod.set_str("RequestMaxTokens", "not-a-num")
+        mod.set_str("RequestTopP", "")
+        mod.set_str("RequestFrequencyPenalty", "-0.0")
+        mod.set_str("RequestPresencePenalty", "-0")
+        body2 = json.loads(mod.call("BuildPostBody", s("sys"), s("hello")).to_str())
+        assert "temperature" not in body2
+        assert "top_p" not in body2
+        assert body2["max_tokens"] == 4096
+        assert body2["frequency_penalty"] == 0
+        assert body2["presence_penalty"] == 0
+
+        # EscapeJson escapes \, ", and all control chars 0x00..0x1F
+        ctrl = bytes([0x5C, 0x22] + list(range(0x00, 0x20)))
+        escaped = mod.call("EscapeJson", s(ctrl)).to_str()
+        decoded_ctrl = json.loads('"' + escaped + '"')
+        assert decoded_ctrl.encode("latin-1") == ctrl
+
+    def test_redact_secrets() -> None:
+        mod.reset()
+        # Active api_key + EscapeJson(api_key)
+        mod.set_str("api_key", 'tok"en\\123')
+        r_active = mod.call("RedactSecrets", s('failed with tok"en\\123 and json tok\\"en\\\\123')).to_str()
+        assert 'tok"en\\123' not in r_active and 'tok\\"en\\\\123' not in r_active
+        mod.set_str("api_key", "")
+
+        secret_cases = [
+            ('{"api_key":"secret123"}', "secret123"),
+            ('{\\"api_key\\":\\"secret123\\"}', "secret123"),
+            ('{"api_key" : "secret123"}', "secret123"),
+            ("password = hunter2", "hunter2"),
+            ("openai_api_key=secret_oa", "secret_oa"),
+            ("user_token=secret_ut", "secret_ut"),
+            ("Authorization: Bearer sk-123", "sk-123"),
+            ("AUTHORIZATION: Bearer sk-123", "sk-123"),
+            ("Authorization: Api-Key secret_ak", "secret_ak"),
+            ('Authorization: Digest username="alice", response="deadbeef"', "deadbeef"),
+            ("Authorization: AWS4-HMAC-SHA256 Credential=AKIA, Signature=sig123", "sig123"),
+            ('{"error": "Authorization: Bearer tok999"}', "tok999"),
+            ('Cookie: session="a_secret"; csrf="b_secret"', "b_secret"),
+            ("Set-Cookie: sid=xyz789; HttpOnly", "xyz789"),
+            ("http://user:pa;ss@localhost:1234/v1", "pa;ss"),
+            ("http://user:a&b@localhost:1234", "a&b"),
+            (r"http:\/\/user:pass123@localhost:1234\/v1", "pass123"),
+            ("api_key=[REDACTED]actualsecret", "actualsecret"),
+            ("api_key=[REDACTED][REDACTED]secret", "secret"),
+            # Contraction apostrophes before full-header redaction (M1)
+            ("Can't authenticate: Authorization: Digest realm='foo', response='secret123'", "secret123"),
+            ("Can't send header: Cookie: session='abc'; auth='secret123'", "secret123"),
+            ("It's invalid: Authorization: Bearer tok'en123", "en123"),
+            # Doubly-escaped JSON quotes inside escaped-quote header values (M2)
+            (r'{\"authorization\":\"Digest username=\\\"alice\\\", response=\\\"deadbeef\\\"\"}', "deadbeef"),
+            # Hyphenated query parameters (L1)
+            ("https://api.example.com/v1?x-api-key=mysecret999&foo=1", "mysecret999"),
+            ("https://api.example.com/v1?x-auth-token=authtok888&foo=1", "authtok888"),
+            # Provider tokens
+            ("err sk-lm-abcdef123456", "abcdef123456"),
+            ("err sk-or-v1-abcdef123", "abcdef123"),
+            ("err sk-proj-abcdef123", "abcdef123"),
+            ("err sk-ant-api03-abcdef", "abcdef"),
+            ("err sk-svcacct-abcdef", "abcdef"),
+            ("err gsk_abcdef123456", "abcdef123456"),
+            ("err hf_abcdef123456", "abcdef123456"),
+            ("err xai-abcdef123456", "abcdef123456"),
+            ("err ghp_abcdef123456", "abcdef123456"),
+            ("err gho_abcdef123456", "abcdef123456"),
+            ("err github_pat_abcdef123", "abcdef123"),
+            ("err sk-1234567890abcdef", "1234567890abcdef"),
+        ]
+        problems: list[str] = []
+        for raw, secret in secret_cases:
+            red1 = mod.call("RedactSecrets", s(raw)).to_str()
+            if secret in red1:
+                problems.append(f"LEAK {secret!r} in RedactSecrets({raw!r}) -> {red1!r}")
+            elif "[REDACTED]" not in red1:
+                problems.append(f"NO_MASK in RedactSecrets({raw!r}) -> {red1!r}")
+            red2 = mod.call("RedactSecrets", s(red1)).to_str()
+            if red2 != red1:
+                problems.append(f"NOT_IDEMPOTENT on {raw!r}: 1st={red1!r}, 2nd={red2!r}")
+
+        # Short generic sk- preserved
+        short_res = mod.call("RedactSecrets", s("code sk-abc ok")).to_str()
+        if short_res != "code sk-abc ok":
+            problems.append(f"Short sk- altered: {short_res!r}")
+
+        assert not problems, "; ".join(problems)
+
+    def test_redact_and_cap_error() -> None:
+        mod.reset()
+        # Mixed ASCII + UTF-8 > 512 bytes: <= 512 bytes, ends with "...", valid UTF-8
+        mixed = ("A" * 508) + ("가나다라마바사" * 5)
+        capped_mixed = mod.call("RedactAndCapError", s(mixed)).to_bytes()
+        assert len(capped_mixed) <= 512 and capped_mixed.endswith(b"...")
+        capped_mixed.decode("utf-8")
+
+        # Pure multi-byte UTF-8 > 512 bytes: must NOT split a multi-byte UTF-8 sequence
+        pure_korean = "가" * 200  # 600 bytes UTF-8
+        capped_ko = mod.call("RedactAndCapError", s(pure_korean)).to_bytes()
+        assert len(capped_ko) <= 512 and capped_ko.endswith(b"...")
+        capped_ko.decode("utf-8")
+
+        # 2-byte UTF-8 > 512 bytes
+        two_byte = "é" * 300  # 600 bytes UTF-8
+        capped_2b = mod.call("RedactAndCapError", s(two_byte)).to_bytes()
+        assert len(capped_2b) <= 512 and capped_2b.endswith(b"...")
+        capped_2b.decode("utf-8")
+
+        # 4-byte emoji UTF-8 > 512 bytes
+        four_byte = "😀" * 150  # 600 bytes UTF-8
+        capped_4b = mod.call("RedactAndCapError", s(four_byte)).to_bytes()
+        assert len(capped_4b) <= 512 and capped_4b.endswith(b"...")
+        capped_4b.decode("utf-8")
+
+        # Fallback `else` branch when HostUrlEncode returns non-%XX output for high bytes
+        orig_url_encode = mod.ns["HostUrlEncode"]
+        mod.ns["HostUrlEncode"] = lambda text: ASString(text.to_bytes())
+        try:
+            fallback_mixed = ("A" * 500) + ("가" * 50)
+            capped_fb_mixed = mod.call("RedactAndCapError", s(fallback_mixed)).to_bytes()
+            assert len(capped_fb_mixed) <= 512 and capped_fb_mixed.endswith(b"...")
+            # Loop steps cut back while safe[cut] is non-ASCII, stopping at index 499 ('A').
+            assert capped_fb_mixed.decode("utf-8") == ("A" * 499) + "..."
+
+            fallback_pure = "가" * 200
+            capped_fb_pure = mod.call("RedactAndCapError", s(fallback_pure)).to_bytes()
+            assert len(capped_fb_pure) <= 512 and capped_fb_pure.endswith(b"...")
+            assert capped_fb_pure.decode("utf-8") == "..."
+        finally:
+            mod.ns["HostUrlEncode"] = orig_url_encode
+
+    def test_redact_secrets_performance() -> None:
+        mod.reset()
+        # ToAsciiLower's exact 256-byte behavior is already verified in test_to_ascii_lower;
+        # substitute C-speed bytes.translate only during this 96 KB throughput check so we
+        # measure RedactSecrets' algorithmic O(N) complexity rather than Python loop overhead.
+        ascii_trans = bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ", b"abcdefghijklmnopqrstuvwxyz")
+        orig_lower = mod.ns["ToAsciiLower"]
+        all_bytes = bytes(range(256))
+        assert orig_lower(s(all_bytes)).to_bytes() == all_bytes.translate(ascii_trans)
+        mod.ns["ToAsciiLower"] = lambda text: ASString(text._buf.translate(ascii_trans))
+        try:
+            big = "key=a " * 16000  # 96 KB
+            t0 = time.perf_counter()
+            out = mod.call("RedactSecrets", s(big)).to_str()
+            elapsed = time.perf_counter() - t0
+        finally:
+            mod.ns["ToAsciiLower"] = orig_lower
+        assert "key=[REDACTED]" in out
+        assert elapsed < 1.0, f"RedactSecrets(96KB) took {elapsed:.3f}s (expected < 1.0s)"
+
+    def test_response_parsing() -> None:
+        mod.reset()
+        # Non-visible content part types
+        for hidden in (
+            "refusal", "summary", "summary_text",
+            "reasoning_text", "thinking_delta", "thought_process", "redacted_thinking",
+        ):
+            assert mod.call("IsNonVisibleContentPartType", s(hidden)) is True, f"{hidden} should be hidden"
+        assert mod.call("IsNonVisibleContentPartType", s("text")) is False
+        assert mod.call("IsNonVisibleContentPartType", s("output_text")) is False
+
+        # ExtractContentPart
+        def parse_jv(obj: Any) -> JsonValue:
+            jv = JsonValue()
+            ok = JsonReader().parse(s(json.dumps(obj)), jv)
+            assert ok
+            return jv
+
+        assert mod.call("ExtractContentValue", parse_jv({"content": "top-obj"})).to_str() == "top-obj"
+        assert mod.call("ExtractContentValue", parse_jv({"text": {"value": "nested-val"}})).to_str() == "nested-val"
+        assert mod.call(
+            "ExtractContentValue",
+            parse_jv([
+                {"type": "reasoning_text", "text": "secret thought"},
+                {"type": "refusal", "text": "nope"},
+                {"type": "summary_text", "text": "sum"},
+                {"type": "text", "text": "", "content": [{"text": {"value": "visible!"}}]},
+            ]),
+        ).to_str() == "visible!"
+
+        # findContent depth=32 & nodes=2000 bounds (600-level nesting must NOT overflow!)
+        deep: Any = {"content": "too-deep"}
+        for _ in range(600):
+            deep = {"nested": deep}
+        assert mod.call("findContent", JsonValue(deep)).to_str() == ""
+
+        wide = {"items": [{"k": i} for i in range(2500)] + [{"content": "after-budget"}]}
+        assert mod.call("findContent", JsonValue(wide)).to_str() == ""
+
+        # Skips non-visible keys
+        skipped = {
+            "refusal": {"content": "no"},
+            "summary": {"content": "no"},
+            "thought": {"content": "no"},
+            "thoughts": {"content": "no"},
+            "reasoning_details": {"content": "no"},
+            "data": {"content": "yes"},
+        }
+        assert mod.call("findContent", JsonValue(skipped)).to_str() == "yes"
+
+        # getErrorMessage
+        assert mod.call("getErrorMessage", parse_jv({"error": {"message": "bad key"}})).to_str() == "bad key"
+        assert mod.call("getErrorMessage", parse_jv({"error": "plain err"})).to_str() == "plain err"
+        assert mod.call("getErrorMessage", parse_jv({"choices": [{"error": {"message": "choice err"}}]})).to_str() == "choice err"
+        assert mod.call("getErrorMessage", parse_jv({"detail": "fast api err"})).to_str() == "fast api err"
+        assert mod.call("getErrorMessage", parse_jv({"detail": [{"msg": "field required"}]})).to_str() == "field required"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"metadata": {"raw": "upstream raw"}}})).to_str() == "upstream raw"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"code": "rate_limit"}})).to_str() == "rate_limit"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"code": 429}})).to_str() == "429"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"type": "invalid_request"}})).to_str() == "invalid_request"
+        assert mod.call("getErrorMessage", parse_jv({"message": "http200 err msg"})).to_str() == "http200 err msg"
+
+        # getFinishReason priority: error / content_filter > length > first
+        assert mod.call(
+            "getFinishReason",
+            parse_jv({"choices": [{"finish_reason": "stop"}, {"finish_reason": " LENGTH "}]}),
+        ).to_str() == "length"
+        assert mod.call(
+            "getFinishReason",
+            parse_jv({"choices": [{"finish_reason": "length"}, {"finish_reason": " Content_Filter "}]}),
+        ).to_str() == "content_filter"
+        assert mod.call(
+            "getFinishReason",
+            parse_jv({"choices": [{"finish_reason": "length"}, {"finish_reason": "ERROR"}]}),
+        ).to_str() == "error"
+
+        # TryParseSseResponse
+        sse_ok = (
+            b"\xef\xbb\xbf"
+            b": keep-alive\r\n"
+            b"event: message\r\n"
+            b"id: 1\r\n"
+            b'data: {"choices":[{"delta":{"content":"\xec\x95\x88\xeb\x85\x95"}}]}\r\n'
+            b'data: {"choices":[{"delta":{"content":"\xed\x95\x98\xec\x84\xb8\xec\x9a\x94"},"finish_reason":"stop"}]}\r\n'
+            b"data: [DONE]\r\n"
+        )
+        out_content = ASString()
+        out_err = ASString()
+        assert mod.call("TryParseSseResponse", s(sse_ok), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "안녕하세요"
+        assert out_err.to_str() == ""
+
+        # SSE chunk error
+        sse_err = 'data: {"error":{"message":"overloaded"}}\n'
+        assert mod.call("TryParseSseResponse", s(sse_err), False, 200, out_content, out_err) is True
+        assert "overloaded" in out_err.to_str() and out_content.empty()
+
+        # SSE finish_reason: length
+        sse_len = 'data: {"choices":[{"delta":{"content":"cut"},"finish_reason":"length"}]}\ndata: [DONE]\n'
+        assert mod.call("TryParseSseResponse", s(sse_len), False, 200, out_content, out_err) is True
+        assert "truncated" in out_err.to_str().lower()
+
+        # Non-SSE returns False
+        assert mod.call("TryParseSseResponse", s("<html>502 Bad Gateway</html>"), True, 502, out_content, out_err) is False
+
+    def test_markup_cleanup_and_quality_gate() -> None:
+        mod.reset()
+        # FindHtmlTagEnd 2048-char cap performance
+        evil_html = '<a "' * 2500  # 10 KB
+        t0 = time.perf_counter()
+        end_idx = mod.call("FindHtmlTagEnd", s(evil_html), 0)
+        elapsed = time.perf_counter() - t0
+        assert end_idx == -1
+        assert elapsed < 0.5, f"FindHtmlTagEnd(10KB) took {elapsed:.3f}s"
+
+        # HasInvalidProtectedTokens: EN<->KO reordering passes, missing/duplicate fail
+        toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__"), s("__POT_TAG_D__")])
+        reordered = s("__POT_TAG_C__세계__POT_TAG_D__ __POT_TAG_A__안녕__POT_TAG_B__")
+        assert mod.call("HasInvalidProtectedTokens", reordered, toks) is False
+        missing = s("__POT_TAG_A__안녕__POT_TAG_B__ __POT_TAG_C__세계")
+        assert mod.call("HasInvalidProtectedTokens", missing, toks) is True
+        dup = s("__POT_TAG_A__안녕__POT_TAG_B__ __POT_TAG_C__세계__POT_TAG_D__ __POT_TAG_A__")
+        assert mod.call("HasInvalidProtectedTokens", dup, toks) is True
+
+        # StripReasoningTag + HasUnclosedThinkingTag + O(N) perf
+        assert mod.call("StripReasoningTag", s("<THINK>hmm</THINK>안녕"), s("<think>"), s("</think>")).to_str() == "안녕"
+        assert mod.call("StripReasoningTag", s("a<think>x</think>b<think>y</think>c"), s("<think>"), s("</think>")).to_str() == "abc"
+        assert mod.call("StripReasoningTag", s("stray reasoning</think>실제 자막"), s("<think>"), s("</think>")).to_str() == "실제 자막"
+        assert mod.call("StripReasoningTag", s("<think>never closed"), s("<think>"), s("</think>")).to_str() == ""
+        assert mod.call("HasUnclosedThinkingTag", s("부분 번역 <think>still thinking")) is True
+        assert mod.call("HasUnclosedThinkingTag", s("<think>done</think>안녕")) is False
+
+        t0 = time.perf_counter()
+        many_thinks = "<think></think>" * 5000 + "끝"
+        stripped_many = mod.call("StripReasoningTag", s(many_thinks), s("<think>"), s("</think>")).to_str()
+        elapsed_think = time.perf_counter() - t0
+        assert stripped_many == "끝"
+        assert elapsed_think < 0.5, f"StripReasoningTag(5000 pairs) took {elapsed_think:.3f}s"
+
+        # StripMarkdownCodeFence
+        assert mod.call("StripMarkdownCodeFence", s("```\n안녕\n```"), s("Korean")).to_str() == "안녕"
+        assert mod.call("StripMarkdownCodeFence", s("```srt\n안녕\n```"), s("Korean")).to_str() == "안녕"
+        assert mod.call("StripMarkdownCodeFence", s("````\n안녕\n````"), s("Korean")).to_str() == "안녕"
+        assert mod.call("StripMarkdownCodeFence", s("```__POT_TAG_A__\n안녕__POT_TAG_B__```"), s("Korean")).to_str() == "__POT_TAG_A__\n안녕__POT_TAG_B__"
+        assert mod.call("StripMarkdownCodeFence", s("```Wait\nDon't go!```"), s("English")).to_str() == "Wait\nDon't go!"
+        assert mod.call("StripMarkdownCodeFence", s("```Wait```"), s("English")).to_str() == "Wait"
+        multi_fence = "```\nA\n```\n```\nB\n```"
+        assert mod.call("StripMarkdownCodeFence", s(multi_fence), s("Korean")).to_str() == multi_fence
+
+        # FindHereIsWrapperEnd
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the translation: 안녕"), s("Korean")) > 0
+        assert mod.call("FindHereIsWrapperEnd", s("Here's the Korean: 안녕"), s("Korean")) > 0
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the polished diamond: take it."), s("English")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the text: meet me at 5."), s("English")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here's the result: positive."), s("English")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the English teacher: Mr. Kim."), s("English")) == -1
+
+        # GetQualityDefectScore & IsInvalidCleanedOutput
+        ab_toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__")])
+        markup_only = s("__POT_TAG_A____POT_TAG_B__")
+        assert mod.call("GetQualityDefectScore", markup_only, markup_only, s("<i>hi</i>"), ab_toks, s("Korean")) == 90
+        assert mod.call("IsInvalidCleanedOutput", markup_only, ab_toks, s("<i>hi</i>"), s("Korean")) is True
+
+        # Surviving wrapper / URL-encode in cleaned (+30) > stripped from visibleRaw (+10)
+        empty_toks = ASArray()
+        score_stripped_wrap = mod.call(
+            "GetQualityDefectScore", s("Translation: 안녕"), s("안녕"), s("hi"), empty_toks, s("Korean")
+        )
+        score_surviving_wrap = mod.call(
+            "GetQualityDefectScore", s("```\nA\n```\n```\nB\n```"), s("```\nA\n```\n```\nB\n```"), s("hi"), empty_toks, s("Korean")
+        )
+        assert score_stripped_wrap == 10
+        assert score_surviving_wrap == 30 and score_surviving_wrap > score_stripped_wrap
+
+        score_stripped_url = mod.call(
+            "GetQualityDefectScore", s("안녕%20하세요"), s("안녕 하세요"), s("hi"), empty_toks, s("Korean")
+        )
+        score_surviving_url = mod.call(
+            "GetQualityDefectScore", s("안녕%20하세요"), s("안녕%20하세요"), s("hi"), empty_toks, s("Korean")
+        )
+        assert score_stripped_url == 10
+        assert score_surviving_url == 30 and score_surviving_url > score_stripped_url
+
+        # Unclosed <think> adds +20
+        score_unclosed = mod.call(
+            "GetQualityDefectScore", s("안녕<think>oops"), s("안녕"), s("hi"), empty_toks, s("Korean")
+        )
+        assert score_unclosed == 20
+
+        # End-to-end quality retry: attempt 1 broken multi-fence, attempt 2 clean -> attempt 2 wins
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "```\nbroken\n```\n```\nfence\n```"}}]})
+        )
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "깨끗한 번역"}}]})
+        )
+        out = mod.call("Translate", s("Clean subtitle"), s("English"), s("Korean")).to_str()
+        assert out == "깨끗한 번역", f"Expected clean retry output, got {out!r}"
+        assert len(mod.host.requests) == 2
+
+        # End-to-end invalid output rejection (not returned, not cached)
+        mod.host.reset()
+        mod.call("ClearCache")
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "__POT_TAG_A____POT_TAG_B__"}}]})
+        )
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "__POT_TAG_A____POT_TAG_B__"}}]})
+        )
+        rejected = mod.call("Translate", s("<i>Hello</i>"), s("English"), s("Korean")).to_str()
+        assert rejected == "", f"Markup-only output should be rejected, got {rejected!r}"
+        assert mod.get("CacheKeys").size() == 0
+
+        # Empty DstLang guard
+        mod.host.reset()
+        assert mod.call("Translate", s("Hello"), s("English"), s("")).to_str() == ""
+        assert len(mod.host.requests) == 0
+
+    def test_send_translation_request() -> None:
+        mod.reset()
+        header = mod.call("BuildSendHeader")
+        assert not header.empty()
+
+        # HTTP 400 and 500 JSON error -> secret redacted in last_error
+        for status_code in (400, 500):
+            mod.host.reset()
+            mod.host.queue_response(
+                status_code,
+                json.dumps({"error": {"message": "bad key sk-proj-abc123456"}}),
+            )
+            res = mod.call(
+                "SendTranslationRequest",
+                s("http://localhost:1234/"),
+                header,
+                s("sys"),
+                s("hello"),
+            ).to_str()
+            err = mod.get("last_error").to_str()
+            assert res == "", f"Expected empty response on HTTP {status_code}, got {res!r}"
+            assert f"HTTP {status_code} API error:" in err, f"Unexpected last_error: {err!r}"
+            assert "[REDACTED]" in err, f"Expected redaction in last_error: {err!r}"
+            assert "sk-proj-abc123456" not in err and "abc123456" not in err, f"Secret leaked in {err!r}"
+            assert not mod.host.open_handles, "HTTP handle leak detected!"
+
+        # HTTP 502 non-JSON HTML error and HTTP 502 empty JSON error
+        mod.host.reset()
+        mod.host.queue_response(502, "<html><body>502 Bad Gateway</body></html>")
+        res_502 = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        err_502 = mod.get("last_error").to_str()
+        assert res_502 == ""
+        assert err_502 == "HTTP error 502 (non-JSON response).", f"Unexpected 502 HTML error: {err_502!r}"
+        assert not mod.host.open_handles
+
+        mod.host.reset()
+        mod.host.queue_response(502, "{}")
+        res_502_json = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        err_502_json = mod.get("last_error").to_str()
+        assert res_502_json == ""
+        assert err_502_json == "HTTP error 502.", f"Unexpected 502 JSON error: {err_502_json!r}"
+        assert not mod.host.open_handles
+
+        # 1 MiB response cap: 1048576 bytes allowed vs 1048577 bytes rejected
+        base_json = b'{"choices":[{"message":{"content":"ok"}}]}'
+        exact_1mib = base_json + (b" " * (1048576 - len(base_json)))
+        over_1mib = base_json + (b" " * (1048577 - len(base_json)))
+        assert len(exact_1mib) == 1048576 and len(over_1mib) == 1048577
+
+        mod.host.reset()
+        mod.host.queue_response(200, exact_1mib)
+        res_1mib = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        assert res_1mib == "ok", f"1048576-byte response should succeed, got {res_1mib!r} (err={mod.get('last_error').to_str()!r})"
+        assert mod.get("last_error").to_str() == ""
+        assert not mod.host.open_handles
+
+        mod.host.reset()
+        mod.host.queue_response(200, over_1mib)
+        res_over = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        err_over = mod.get("last_error").to_str()
+        assert res_over == "", f"1048577-byte response should be rejected, got {res_over!r}"
+        assert "exceeded maximum allowed size" in err_over, f"Unexpected size cap error: {err_over!r}"
+        assert not mod.host.open_handles
+
+        # UTF-8 BOM-prefixed JSON HTTP 200 response
+        mod.host.reset()
+        bom_json = b"\xef\xbb\xbf" + json.dumps(
+            {"choices": [{"message": {"content": "BOM 통과"}, "finish_reason": "stop"}]}
+        ).encode("utf-8")
+        mod.host.queue_response(200, bom_json)
+        res_bom = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        assert res_bom == "BOM 통과", f"BOM JSON response failed: {res_bom!r} (err={mod.get('last_error').to_str()!r})"
+        assert mod.get("last_error").to_str() == ""
+        assert not mod.host.open_handles
+
+        # Direct URL validation without calling HostOpenHTTP
+        invalid_urls = [
+            "http://localhost:1234",              # missing trailing /
+            "ftp://localhost:1234/",              # non-http(s) scheme
+            "http://user:pass@localhost:1234/",   # @ credentials
+            "http://localhost:1234/?foo=1",       # query string
+            "http://localhost:1234/#frag",        # fragment
+        ]
+        for bad_url in invalid_urls:
+            mod.host.reset()
+            res_bad = mod.call(
+                "SendTranslationRequest",
+                s(bad_url),
+                header,
+                s("sys"),
+                s("hello"),
+            ).to_str()
+            assert res_bad == "", f"Expected rejection for {bad_url!r}, got {res_bad!r}"
+            assert "Server URL is invalid" in mod.get("last_error").to_str(), (
+                f"Unexpected error for {bad_url!r}: {mod.get('last_error').to_str()!r}"
+            )
+            assert len(mod.host.requests) == 0, f"HostOpenHTTP must not be called for {bad_url!r}"
+
+    def test_translate_utf8_lang_writeback_and_debug_mode() -> None:
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+
+        # 1. Normal Translate return writes UTF8 to SrcLang & DstLang
+        mod.host.queue_response(
+            200,
+            json.dumps({"choices": [{"message": {"content": "안녕하세요"}, "finish_reason": "stop"}]}),
+        )
+        src1, dst1 = s("English"), s("Korean")
+        out1 = mod.call("Translate", s("Hello"), src1, dst1).to_str()
+        assert out1 == "안녕하세요"
+        assert src1.to_str() == "UTF8" and dst1.to_str() == "UTF8"
+        assert len(mod.host.requests) == 1
+        assert not mod.host.open_handles
+
+        # 2. Cache hit return writes UTF8 to SrcLang & DstLang with 0 second HTTP call
+        src2, dst2 = s("English"), s("Korean")
+        out2 = mod.call("Translate", s("Hello"), src2, dst2).to_str()
+        assert out2 == "안녕하세요"
+        assert src2.to_str() == "UTF8" and dst2.to_str() == "UTF8"
+        assert len(mod.host.requests) == 1, f"Expected 0 second HTTP call on cache hit, got {len(mod.host.requests)}"
+
+        # 3. Markup-only pass-through writes UTF8 to SrcLang & DstLang with 0 HTTP call
+        mod.host.reset()
+        src3, dst3 = s("English"), s("Korean")
+        out3 = mod.call("Translate", s("<i>{\\an8}</i>"), src3, dst3).to_str()
+        assert out3 == "<i>{\\an8}</i>"
+        assert src3.to_str() == "UTF8" and dst3.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0, "Markup-only pass-through must not make HTTP calls"
+
+        # Sanity: DebugMode = false error returns "" without overwriting SrcLang/DstLang
+        mod.host.reset()
+        mod.host.queue_open_failure()
+        src_no_dbg, dst_no_dbg = s("English"), s("Korean")
+        out_no_dbg = mod.call("Translate", s("Fail quietly"), src_no_dbg, dst_no_dbg).to_str()
+        assert out_no_dbg == ""
+        assert src_no_dbg.to_str() == "English" and dst_no_dbg.to_str() == "Korean"
+
+        # 4. Non-empty DebugMode = true error returns write UTF8 to SrcLang & DstLang
+        mod.reset()
+        mod.set_val("DebugMode", True)
+
+        # 4a. Invalid URL
+        mod.set_str("http_url", "ftp://invalid-host")
+        mod.set_val("http_url_normalized", False)
+        src_url, dst_url = s("English"), s("Korean")
+        out_url = mod.call("Translate", s("Hello"), src_url, dst_url).to_str()
+        assert out_url.startswith("[LM Studio translator] ") and "Server URL is invalid" in out_url
+        assert src_url.to_str() == "UTF8" and dst_url.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0
+
+        # 4b. Empty safeDstLang
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        src_dst, dst_dst = s("English"), s("   ")
+        out_dst = mod.call("Translate", s("Hello"), src_dst, dst_dst).to_str()
+        assert out_dst.startswith("[LM Studio translator] ") and "Target language is missing." in out_dst
+        assert src_dst.to_str() == "UTF8" and dst_dst.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0
+
+        # 4c. Failed HTTP (HostOpenHTTP returns 0)
+        mod.host.reset()
+        mod.host.queue_open_failure()
+        src_http, dst_http = s("English"), s("Korean")
+        out_http = mod.call("Translate", s("Hello"), src_http, dst_http).to_str()
+        assert out_http.startswith("[LM Studio translator] ") and "HTTP request failed" in out_http
+        assert src_http.to_str() == "UTF8" and dst_http.to_str() == "UTF8"
+
+        # 5. End-to-end DebugMode = true active api_key redaction & <= 512-byte UTF-8-safe capping
+        mod.reset()
+        secret_key = "live-secret-api-key-987654321"
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("key=" + secret_key)).to_str() == "200 ok"
+        mod.set_val("DebugMode", True)
+        long_err_msg = f"Invalid credential {secret_key}: " + ("오류상세정보" * 50)
+        mod.host.queue_response(500, json.dumps({"error": {"message": long_err_msg}}))
+
+        src_dbg, dst_dbg = s("English"), s("Korean")
+        dbg_out = mod.call("Translate", s("Hello"), src_dbg, dst_dbg)
+        dbg_bytes = dbg_out.to_bytes()
+        dbg_text = dbg_bytes.decode("utf-8")
+        assert dbg_text.startswith("[LM Studio translator] "), f"Unexpected debug prefix: {dbg_text!r}"
+        assert secret_key not in dbg_text, f"Active api_key leaked in debug subtitle: {dbg_text!r}"
+        assert "[REDACTED]" in dbg_text, f"Expected [REDACTED] in debug subtitle: {dbg_text!r}"
+        assert len(dbg_bytes) <= 512, f"Debug subtitle exceeded 512 bytes: {len(dbg_bytes)}"
+        assert dbg_bytes.endswith(b"..."), f"Expected truncated debug subtitle to end with '...': {dbg_text!r}"
+        assert src_dbg.to_str() == "UTF8" and dst_dbg.to_str() == "UTF8"
+        assert mod.host.console_opened >= 1
+        assert not mod.host.open_handles
+
+    def test_cache_limits_and_clear() -> None:
+        mod.reset()
+        # Entry > 16384 bytes is skipped
+        mod.call("PutCachedTranslation", s("k" * 10000), s("v" * 6385))
+        assert mod.get("CacheKeys").size() == 0
+        # Entry == 16384 bytes is accepted
+        mod.call("PutCachedTranslation", s("k" * 10000), s("v" * 6384))
+        assert mod.get("CacheKeys").size() == 1
+        assert mod.get("CacheValues").size() == 1
+        # ClearCache clears in lockstep
+        mod.call("ClearCache")
+        assert mod.get("CacheKeys").size() == 0
+        assert mod.get("CacheValues").size() == 0
+
+    runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
+    runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
+    runner.check("NormalizeBaseUrl + IsNumericOrHexIpv4LikeHost + IsValidUrlPath", test_normalize_base_url)
+    runner.check("/v1/v1 idempotency (ServerLogin -> Translate -> SendTranslationRequest) & OnFinalize", test_v1_v1_idempotency_end_to_end)
+    runner.check("HasOption / GetOptionValue / ServerLogin option parsing", test_options_and_server_login)
+    runner.check("SanitizeJsonNumber / BuildPostBody / EscapeJson", test_json_numbers_and_post_body)
+    runner.check("RedactSecrets (secrets, headers, URLs, provider tokens, idempotency)", test_redact_secrets)
+    runner.check("RedactAndCapError (512-byte cap, multi-byte UTF-8 boundary safety)", test_redact_and_cap_error)
+    runner.check("RedactSecrets 96 KB performance (< 1.0s)", test_redact_secrets_performance)
+    runner.check("Response parsing (ExtractContentPart, findContent bounds, errors, finish_reason, SSE)", test_response_parsing)
+    runner.check("SendTranslationRequest (HTTP 400/500/502, 1 MiB cap, UTF-8 BOM, direct URL validation)", test_send_translation_request)
+    runner.check("Translate SrcLang/DstLang UTF8 write-back (normal, cache, markup-only, DebugMode) & debug redaction/cap", test_translate_utf8_lang_writeback_and_debug_mode)
+    runner.check("Markup protection, cleanup, quality gate, and retry behavior", test_markup_cleanup_and_quality_gate)
+    runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
+
+
+def main() -> int:
+    raw_bytes = AS_PATH.read_bytes()
+    source_text = raw_bytes.decode("utf-8-sig")
+
+    tokens = tokenize(source_text)
+    globals_list, funcs_list = Parser(tokens).parse_program()
+
+    runner = TestRunner()
+    run_static_checks(runner, raw_bytes, source_text, tokens, globals_list, funcs_list)
+
+    mod = ASModule(globals_list, funcs_list)
+    run_behavioral_checks(runner, mod)
+
+    print(f"\nSummary: {runner.passed} passed, {runner.failed} failed")
+    if runner.failures:
+        print("\nFailures:")
+        for name, msg in runner.failures:
+            print(f"  - {name}: {msg}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
