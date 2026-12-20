@@ -1231,7 +1231,11 @@ class Transpiler:
         # Parameter value-copy / normalization semantics
         for p in func.params:
             if p.type_name == "string":
-                if p.ref_mode in ("out", "inout"):
+                if p.ref_mode in ("out", "inout") or (
+                    func.name == "Translate"
+                    and p.ref_mode == "in"
+                    and p.name in ("SrcLang", "DstLang")
+                ):
                     lines.append(
                         f"    if not isinstance({p.name}, ASString): {p.name} = ASString.from_val({p.name})"
                     )
@@ -2303,6 +2307,23 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert len(capped_4b) <= 512 and capped_4b.endswith(b"...")
         capped_4b.decode("utf-8")
 
+        # Fallback `else` branch when HostUrlEncode returns non-%XX output for high bytes
+        orig_url_encode = mod.ns["HostUrlEncode"]
+        mod.ns["HostUrlEncode"] = lambda text: ASString(text.to_bytes())
+        try:
+            fallback_mixed = ("A" * 500) + ("가" * 50)
+            capped_fb_mixed = mod.call("RedactAndCapError", s(fallback_mixed)).to_bytes()
+            assert len(capped_fb_mixed) <= 512 and capped_fb_mixed.endswith(b"...")
+            # Loop steps cut back while safe[cut] is non-ASCII, stopping at index 499 ('A').
+            assert capped_fb_mixed.decode("utf-8") == ("A" * 499) + "..."
+
+            fallback_pure = "가" * 200
+            capped_fb_pure = mod.call("RedactAndCapError", s(fallback_pure)).to_bytes()
+            assert len(capped_fb_pure) <= 512 and capped_fb_pure.endswith(b"...")
+            assert capped_fb_pure.decode("utf-8") == "..."
+        finally:
+            mod.ns["HostUrlEncode"] = orig_url_encode
+
     def test_redact_secrets_performance() -> None:
         mod.reset()
         # ToAsciiLower's exact 256-byte behavior is already verified in test_to_ascii_lower;
@@ -2542,6 +2563,223 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.call("Translate", s("Hello"), s("English"), s("")).to_str() == ""
         assert len(mod.host.requests) == 0
 
+    def test_send_translation_request() -> None:
+        mod.reset()
+        header = mod.call("BuildSendHeader")
+        assert not header.empty()
+
+        # HTTP 400 and 500 JSON error -> secret redacted in last_error
+        for status_code in (400, 500):
+            mod.host.reset()
+            mod.host.queue_response(
+                status_code,
+                json.dumps({"error": {"message": "bad key sk-proj-abc123456"}}),
+            )
+            res = mod.call(
+                "SendTranslationRequest",
+                s("http://localhost:1234/"),
+                header,
+                s("sys"),
+                s("hello"),
+            ).to_str()
+            err = mod.get("last_error").to_str()
+            assert res == "", f"Expected empty response on HTTP {status_code}, got {res!r}"
+            assert f"HTTP {status_code} API error:" in err, f"Unexpected last_error: {err!r}"
+            assert "[REDACTED]" in err, f"Expected redaction in last_error: {err!r}"
+            assert "sk-proj-abc123456" not in err and "abc123456" not in err, f"Secret leaked in {err!r}"
+            assert not mod.host.open_handles, "HTTP handle leak detected!"
+
+        # HTTP 502 non-JSON HTML error and HTTP 502 empty JSON error
+        mod.host.reset()
+        mod.host.queue_response(502, "<html><body>502 Bad Gateway</body></html>")
+        res_502 = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        err_502 = mod.get("last_error").to_str()
+        assert res_502 == ""
+        assert err_502 == "HTTP error 502 (non-JSON response).", f"Unexpected 502 HTML error: {err_502!r}"
+        assert not mod.host.open_handles
+
+        mod.host.reset()
+        mod.host.queue_response(502, "{}")
+        res_502_json = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        err_502_json = mod.get("last_error").to_str()
+        assert res_502_json == ""
+        assert err_502_json == "HTTP error 502.", f"Unexpected 502 JSON error: {err_502_json!r}"
+        assert not mod.host.open_handles
+
+        # 1 MiB response cap: 1048576 bytes allowed vs 1048577 bytes rejected
+        base_json = b'{"choices":[{"message":{"content":"ok"}}]}'
+        exact_1mib = base_json + (b" " * (1048576 - len(base_json)))
+        over_1mib = base_json + (b" " * (1048577 - len(base_json)))
+        assert len(exact_1mib) == 1048576 and len(over_1mib) == 1048577
+
+        mod.host.reset()
+        mod.host.queue_response(200, exact_1mib)
+        res_1mib = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        assert res_1mib == "ok", f"1048576-byte response should succeed, got {res_1mib!r} (err={mod.get('last_error').to_str()!r})"
+        assert mod.get("last_error").to_str() == ""
+        assert not mod.host.open_handles
+
+        mod.host.reset()
+        mod.host.queue_response(200, over_1mib)
+        res_over = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        err_over = mod.get("last_error").to_str()
+        assert res_over == "", f"1048577-byte response should be rejected, got {res_over!r}"
+        assert "exceeded maximum allowed size" in err_over, f"Unexpected size cap error: {err_over!r}"
+        assert not mod.host.open_handles
+
+        # UTF-8 BOM-prefixed JSON HTTP 200 response
+        mod.host.reset()
+        bom_json = b"\xef\xbb\xbf" + json.dumps(
+            {"choices": [{"message": {"content": "BOM 통과"}, "finish_reason": "stop"}]}
+        ).encode("utf-8")
+        mod.host.queue_response(200, bom_json)
+        res_bom = mod.call(
+            "SendTranslationRequest",
+            s("http://localhost:1234/"),
+            header,
+            s("sys"),
+            s("hello"),
+        ).to_str()
+        assert res_bom == "BOM 통과", f"BOM JSON response failed: {res_bom!r} (err={mod.get('last_error').to_str()!r})"
+        assert mod.get("last_error").to_str() == ""
+        assert not mod.host.open_handles
+
+        # Direct URL validation without calling HostOpenHTTP
+        invalid_urls = [
+            "http://localhost:1234",              # missing trailing /
+            "ftp://localhost:1234/",              # non-http(s) scheme
+            "http://user:pass@localhost:1234/",   # @ credentials
+            "http://localhost:1234/?foo=1",       # query string
+            "http://localhost:1234/#frag",        # fragment
+        ]
+        for bad_url in invalid_urls:
+            mod.host.reset()
+            res_bad = mod.call(
+                "SendTranslationRequest",
+                s(bad_url),
+                header,
+                s("sys"),
+                s("hello"),
+            ).to_str()
+            assert res_bad == "", f"Expected rejection for {bad_url!r}, got {res_bad!r}"
+            assert "Server URL is invalid" in mod.get("last_error").to_str(), (
+                f"Unexpected error for {bad_url!r}: {mod.get('last_error').to_str()!r}"
+            )
+            assert len(mod.host.requests) == 0, f"HostOpenHTTP must not be called for {bad_url!r}"
+
+    def test_translate_utf8_lang_writeback_and_debug_mode() -> None:
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+
+        # 1. Normal Translate return writes UTF8 to SrcLang & DstLang
+        mod.host.queue_response(
+            200,
+            json.dumps({"choices": [{"message": {"content": "안녕하세요"}, "finish_reason": "stop"}]}),
+        )
+        src1, dst1 = s("English"), s("Korean")
+        out1 = mod.call("Translate", s("Hello"), src1, dst1).to_str()
+        assert out1 == "안녕하세요"
+        assert src1.to_str() == "UTF8" and dst1.to_str() == "UTF8"
+        assert len(mod.host.requests) == 1
+        assert not mod.host.open_handles
+
+        # 2. Cache hit return writes UTF8 to SrcLang & DstLang with 0 second HTTP call
+        src2, dst2 = s("English"), s("Korean")
+        out2 = mod.call("Translate", s("Hello"), src2, dst2).to_str()
+        assert out2 == "안녕하세요"
+        assert src2.to_str() == "UTF8" and dst2.to_str() == "UTF8"
+        assert len(mod.host.requests) == 1, f"Expected 0 second HTTP call on cache hit, got {len(mod.host.requests)}"
+
+        # 3. Markup-only pass-through writes UTF8 to SrcLang & DstLang with 0 HTTP call
+        mod.host.reset()
+        src3, dst3 = s("English"), s("Korean")
+        out3 = mod.call("Translate", s("<i>{\\an8}</i>"), src3, dst3).to_str()
+        assert out3 == "<i>{\\an8}</i>"
+        assert src3.to_str() == "UTF8" and dst3.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0, "Markup-only pass-through must not make HTTP calls"
+
+        # Sanity: DebugMode = false error returns "" without overwriting SrcLang/DstLang
+        mod.host.reset()
+        mod.host.queue_open_failure()
+        src_no_dbg, dst_no_dbg = s("English"), s("Korean")
+        out_no_dbg = mod.call("Translate", s("Fail quietly"), src_no_dbg, dst_no_dbg).to_str()
+        assert out_no_dbg == ""
+        assert src_no_dbg.to_str() == "English" and dst_no_dbg.to_str() == "Korean"
+
+        # 4. Non-empty DebugMode = true error returns write UTF8 to SrcLang & DstLang
+        mod.reset()
+        mod.set_val("DebugMode", True)
+
+        # 4a. Invalid URL
+        mod.set_str("http_url", "ftp://invalid-host")
+        mod.set_val("http_url_normalized", False)
+        src_url, dst_url = s("English"), s("Korean")
+        out_url = mod.call("Translate", s("Hello"), src_url, dst_url).to_str()
+        assert out_url.startswith("[LM Studio translator] ") and "Server URL is invalid" in out_url
+        assert src_url.to_str() == "UTF8" and dst_url.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0
+
+        # 4b. Empty safeDstLang
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        src_dst, dst_dst = s("English"), s("   ")
+        out_dst = mod.call("Translate", s("Hello"), src_dst, dst_dst).to_str()
+        assert out_dst.startswith("[LM Studio translator] ") and "Target language is missing." in out_dst
+        assert src_dst.to_str() == "UTF8" and dst_dst.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0
+
+        # 4c. Failed HTTP (HostOpenHTTP returns 0)
+        mod.host.reset()
+        mod.host.queue_open_failure()
+        src_http, dst_http = s("English"), s("Korean")
+        out_http = mod.call("Translate", s("Hello"), src_http, dst_http).to_str()
+        assert out_http.startswith("[LM Studio translator] ") and "HTTP request failed" in out_http
+        assert src_http.to_str() == "UTF8" and dst_http.to_str() == "UTF8"
+
+        # 5. End-to-end DebugMode = true active api_key redaction & <= 512-byte UTF-8-safe capping
+        mod.reset()
+        secret_key = "live-secret-api-key-987654321"
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("key=" + secret_key)).to_str() == "200 ok"
+        mod.set_val("DebugMode", True)
+        long_err_msg = f"Invalid credential {secret_key}: " + ("오류상세정보" * 50)
+        mod.host.queue_response(500, json.dumps({"error": {"message": long_err_msg}}))
+
+        src_dbg, dst_dbg = s("English"), s("Korean")
+        dbg_out = mod.call("Translate", s("Hello"), src_dbg, dst_dbg)
+        dbg_bytes = dbg_out.to_bytes()
+        dbg_text = dbg_bytes.decode("utf-8")
+        assert dbg_text.startswith("[LM Studio translator] "), f"Unexpected debug prefix: {dbg_text!r}"
+        assert secret_key not in dbg_text, f"Active api_key leaked in debug subtitle: {dbg_text!r}"
+        assert "[REDACTED]" in dbg_text, f"Expected [REDACTED] in debug subtitle: {dbg_text!r}"
+        assert len(dbg_bytes) <= 512, f"Debug subtitle exceeded 512 bytes: {len(dbg_bytes)}"
+        assert dbg_bytes.endswith(b"..."), f"Expected truncated debug subtitle to end with '...': {dbg_text!r}"
+        assert src_dbg.to_str() == "UTF8" and dst_dbg.to_str() == "UTF8"
+        assert mod.host.console_opened >= 1
+        assert not mod.host.open_handles
+
     def test_cache_limits_and_clear() -> None:
         mod.reset()
         # Entry > 16384 bytes is skipped
@@ -2566,6 +2804,8 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("RedactAndCapError (512-byte cap, multi-byte UTF-8 boundary safety)", test_redact_and_cap_error)
     runner.check("RedactSecrets 96 KB performance (< 1.0s)", test_redact_secrets_performance)
     runner.check("Response parsing (ExtractContentPart, findContent bounds, errors, finish_reason, SSE)", test_response_parsing)
+    runner.check("SendTranslationRequest (HTTP 400/500/502, 1 MiB cap, UTF-8 BOM, direct URL validation)", test_send_translation_request)
+    runner.check("Translate SrcLang/DstLang UTF8 write-back (normal, cache, markup-only, DebugMode) & debug redaction/cap", test_translate_utf8_lang_writeback_and_debug_mode)
     runner.check("Markup protection, cleanup, quality gate, and retry behavior", test_markup_cleanup_and_quality_gate)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 

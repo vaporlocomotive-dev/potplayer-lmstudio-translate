@@ -563,6 +563,18 @@ try {
 		}
 	}
 
+	Invoke-Test "Build: mid-path trailing space (dir \out) rejected by Assert-SafePathSyntax and leaves nothing created" {
+		$caseDir = Join-Path -Path $buildBase -ChildPath "mid-space"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$badOut = Join-Path -Path $caseDir -ChildPath "dir \out"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $badOut)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for mid-path trailing space OutputDir '$badOut'"
+		$unwrapped = $res.Combined -replace '\r?\n', ''
+		Assert-True ($unwrapped -match "path segment ending with a dot or space") "Expected Assert-SafePathSyntax rejection message. Output: $($res.Combined)"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($caseDir).Length) "Nothing must be created under '$caseDir' when mid-path trailing space is rejected"
+	}
+
 	Invoke-Test "Build: junction reparse point as OutputDir and as OutputDir parent rejected" {
 		$targetDir = Join-Path -Path $buildBase -ChildPath "junc-target"
 		$juncDir = Join-Path -Path $buildBase -ChildPath "junc-link"
@@ -906,6 +918,35 @@ Write-Output `$expanded
 		Assert-True (-not (Test-Path -LiteralPath $goodDest -PathType Leaf)) "Good destination must not be created when LogPath is rejected"
 	}
 
+	Invoke-Test "Install: mid-path trailing space (dir \sub.as and dir \install.log) rejected and leaves nothing created" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "mid-space"
+		$destScope = Join-Path -Path $caseDir -ChildPath "dest-scope"
+		$logScope = Join-Path -Path $caseDir -ChildPath "log-scope"
+		$badLogScope = Join-Path -Path $caseDir -ChildPath "bad-log-scope"
+		$goodDestScope = Join-Path -Path $caseDir -ChildPath "good-dest-scope"
+		[System.IO.Directory]::CreateDirectory($destScope) | Out-Null
+		[System.IO.Directory]::CreateDirectory($logScope) | Out-Null
+		[System.IO.Directory]::CreateDirectory($badLogScope) | Out-Null
+		[System.IO.Directory]::CreateDirectory($goodDestScope) | Out-Null
+
+		$badDest = Join-Path -Path $destScope -ChildPath "dir \sub.as"
+		$validLog = Join-Path -Path $logScope -ChildPath "install.log"
+		$rDest = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $badDest, "-LogPath", $validLog)
+		Assert-True ($rDest.ExitCode -ne 0) "Expected non-zero exit for mid-path trailing space DestinationPath '$badDest'"
+		$unwrappedDest = $rDest.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedDest -match "path segment ending with a dot or space") "Expected Assert-SafePathSyntax rejection for DestinationPath. Output: $($rDest.Combined)"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($destScope).Length) "Nothing must be created under '$destScope' when mid-path trailing space DestinationPath is rejected"
+
+		$badLog = Join-Path -Path $badLogScope -ChildPath "dir \install.log"
+		$goodDest = Join-Path -Path $goodDestScope -ChildPath "sub.as"
+		$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $badLog)
+		Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit for mid-path trailing space LogPath '$badLog'"
+		$unwrappedLog = $rLog.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedLog -match "path segment ending with a dot or space") "Expected Assert-SafePathSyntax rejection for LogPath. Output: $($rLog.Combined)"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($badLogScope).Length) "Nothing must be created under '$badLogScope' when mid-path trailing space LogPath is rejected"
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($goodDestScope).Length) "Destination must not be created when mid-path trailing space LogPath is rejected"
+	}
+
 	Invoke-Test "Install: junction reparse point as LogPath parent and DestinationPath parent rejected" {
 		$caseDir = Join-Path -Path $instBase -ChildPath "junctions"
 		$targetDir = Join-Path -Path $caseDir -ChildPath "target"
@@ -987,6 +1028,51 @@ Write-Output `$expanded
 		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
 		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when destination directory does not exist"
 		Assert-True (-not (Test-Path -LiteralPath $missingDir)) "Non-existent destination directory must never be auto-created"
+	}
+
+	Invoke-Test "Install: failure-path ERROR log created when destination validation fails with valid LogPath" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "error-log-dest-fail"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$missingDir = Join-Path -Path $caseDir -ChildPath "missing-parent"
+		$destPath = Join-Path -Path $missingDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "failure.log"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when destination parent directory does not exist"
+		Assert-True (-not (Test-Path -LiteralPath $missingDir)) "Non-existent destination parent directory must not be created"
+		Assert-True (Test-Path -LiteralPath $logPath -PathType Leaf) "Expected failure log to be created at '$logPath'"
+		$logLines = @(Get-Content -LiteralPath $logPath)
+		Assert-True ($logLines.Count -ge 2) "Expected failure log to contain status and error detail lines"
+		Assert-Equal "ERROR" $logLines[0] "First line of failure log must be ERROR"
+		Assert-True ($logLines -contains "ERROR") "Failure log must contain ERROR"
+		Assert-True (($logLines -join " ") -match "Destination directory not found") "Failure log must record destination validation error detail"
+	}
+
+	Invoke-Test "Install: LogPath==SourcePath collision keeps SourcePath bytes and SHA-256 unchanged (no ERROR log overwrite)" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "error-log-source-collision"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$source = Join-Path -Path $caseDir -ChildPath "source.as"
+		$dest = Join-Path -Path $caseDir -ChildPath "dest.as"
+		[System.IO.File]::WriteAllText($source, "// original source script bytes - must not be overwritten`r`nstring GetTitle() { return `"LM Studio`"; }`r`n")
+		$beforeBytes = [System.IO.File]::ReadAllBytes($source)
+		$beforeHash = Get-Sha256 -Path $source
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $source, "-DestinationPath", $dest, "-LogPath", $source)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when LogPath collides with SourcePath"
+		Assert-True (Test-Path -LiteralPath $source -PathType Leaf) "SourcePath must still exist"
+		Assert-True (-not (Test-Path -LiteralPath $dest -PathType Leaf)) "DestinationPath must not be created on collision"
+
+		$afterBytes = [System.IO.File]::ReadAllBytes($source)
+		$afterHash = Get-Sha256 -Path $source
+		Assert-Equal $beforeHash $afterHash "SourcePath SHA-256 must remain completely unchanged"
+		Assert-Equal $beforeBytes.Length $afterBytes.Length "SourcePath byte length must remain completely unchanged"
+		for ($i = 0; $i -lt $beforeBytes.Length; $i++) {
+			if ($beforeBytes[$i] -ne $afterBytes[$i]) {
+				throw "SourcePath byte mismatch at offset $i (expected $($beforeBytes[$i]), got $($afterBytes[$i]))"
+			}
+		}
+		$afterText = [System.IO.File]::ReadAllText($source)
+		Assert-True (-not $afterText.Contains("ERROR")) "SourcePath must not be overwritten with an ERROR log"
 	}
 
 	Invoke-Test "Global: no stray temp files anywhere in sandbox and repo artifacts untouched" {
