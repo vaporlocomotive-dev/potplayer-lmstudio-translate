@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import locale
+import math
+import os
 import re
 import sys
 import time
@@ -25,6 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 AS_PATH = REPO_ROOT / "SubtitleTranslate - LM Studio.as"
 README_EN_PATH = REPO_ROOT / "README.md"
 README_KO_PATH = REPO_ROOT / "README.ko.md"
+API_TXT = Path(os.environ.get("POTPLAYER_API_TXT", r"C:\Program Files\DAUM\PotPlayer\Extension\api.txt"))
 
 
 # =============================================================================
@@ -802,22 +805,18 @@ class ASString:
     def empty(self) -> bool:
         return len(self._buf) == 0
 
-    def substr(self, pos: int, count: int | None = None) -> "ASString":
+    def substr(self, pos: int = 0, count: int = -1) -> "ASString":
         n = len(self._buf)
-        if pos < 0:
-            pos = 0
-        if pos >= n:
+        if pos < 0 or pos >= n:
             return ASString(b"")
-        if count is None:
+        if count < 0:
             return ASString(self._buf[pos:])
-        if count <= 0:
+        if count == 0:
             return ASString(b"")
         return ASString(self._buf[pos:pos + count])
 
     def find(self, needle: "ASString", pos: int = 0) -> int:
-        if pos < 0:
-            pos = 0
-        if pos > len(self._buf):
+        if pos < 0 or pos > len(self._buf):
             return -1
         return self._buf.find(needle._buf, pos)
 
@@ -897,12 +896,56 @@ class ASArray:
         return [x.to_str() for x in self._items]
 
 
+class ASIntArray:
+    """AngelScript array<int> container."""
+    __slots__ = ("_items",)
+
+    def __init__(self, items: list[int] | None = None):
+        self._items: list[int] = [int(x) for x in (items or [])]
+
+    def copy(self) -> "ASIntArray":
+        return ASIntArray(list(self._items))
+
+    def size(self) -> int:
+        return len(self._items)
+
+    def insertLast(self, item: int) -> None:
+        self._items.append(int(item))
+
+    def removeAt(self, index: int) -> None:
+        del self._items[index]
+
+    def erase(self, index: int) -> None:
+        del self._items[index]
+
+    def __getitem__(self, index: int) -> int:
+        return self._items[index]
+
+    def __setitem__(self, index: int, value: int) -> None:
+        self._items[index] = int(value)
+
+    def to_list(self) -> list[int]:
+        return list(self._items)
+
+
+_INT32_MIN = -2147483648
+_INT32_MAX = 2147483647
+_INT64_MIN = -9223372036854775808
+_INT64_MAX = 9223372036854775807
+
+
 class JsonValue:
     """PotPlayer AngelScript JsonValue wrapper."""
     __slots__ = ("_val",)
 
     def __init__(self, val: Any = None):
         self._val = val
+
+    def isNull(self) -> bool:
+        return self._val is None
+
+    def isBool(self) -> bool:
+        return isinstance(self._val, bool)
 
     def isObject(self) -> bool:
         return isinstance(self._val, dict)
@@ -912,6 +955,20 @@ class JsonValue:
 
     def isString(self) -> bool:
         return isinstance(self._val, str)
+
+    def isInt(self) -> bool:
+        return (
+            isinstance(self._val, int)
+            and not isinstance(self._val, bool)
+            and _INT32_MIN <= self._val <= _INT32_MAX
+        )
+
+    def isInt64(self) -> bool:
+        return (
+            isinstance(self._val, int)
+            and not isinstance(self._val, bool)
+            and _INT64_MIN <= self._val <= _INT64_MAX
+        )
 
     def isIntegral(self) -> bool:
         return isinstance(self._val, int) and not isinstance(self._val, bool)
@@ -923,8 +980,20 @@ class JsonValue:
 
     def asInt(self) -> int:
         if isinstance(self._val, int) and not isinstance(self._val, bool):
+            if not (_INT32_MIN <= self._val <= _INT32_MAX):
+                raise OverflowError(f"JsonValue.asInt() out of 32-bit range: {self._val}")
             return self._val
         return 0
+
+    def asInt64(self) -> int:
+        if isinstance(self._val, int) and not isinstance(self._val, bool):
+            if not (_INT64_MIN <= self._val <= _INT64_MAX):
+                raise OverflowError(f"JsonValue.asInt64() out of 64-bit range: {self._val}")
+            return self._val
+        return 0
+
+    def asBool(self) -> bool:
+        return bool(self._val)
 
     def size(self) -> int:
         if isinstance(self._val, (list, dict)):
@@ -937,16 +1006,26 @@ class JsonValue:
         return ASArray()
 
     def __getitem__(self, key: Any) -> "JsonValue":
-        if isinstance(self._val, dict):
-            k = key.to_str() if isinstance(key, ASString) else str(key)
+        if self._val is None:
+            return JsonValue(None)
+        if isinstance(key, (ASString, str)):
+            if not isinstance(self._val, dict):
+                raise AssertionError(
+                    f"JsonValue string indexing on non-object ({type(self._val).__name__})"
+                )
+            k = key.to_str() if isinstance(key, ASString) else key
             if k in self._val:
                 return JsonValue(self._val[k])
             return JsonValue(None)
-        if isinstance(self._val, list) and isinstance(key, int):
+        if isinstance(key, int) and not isinstance(key, bool):
+            if not isinstance(self._val, list):
+                raise AssertionError(
+                    f"JsonValue int indexing on non-array ({type(self._val).__name__})"
+                )
             if 0 <= key < len(self._val):
                 return JsonValue(self._val[key])
             return JsonValue(None)
-        return JsonValue(None)
+        raise AssertionError(f"JsonValue invalid index type: {type(key).__name__}")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -967,6 +1046,22 @@ class JsonReader:
 
 def _format_int(val: int) -> ASString:
     return ASString(str(int(val)).encode("ascii"))
+
+
+def _as_div(a: int | float, b: int | float) -> int | float:
+    if isinstance(a, float) or isinstance(b, float):
+        return a / b
+    ia, ib = int(a), int(b)
+    q = abs(ia) // abs(ib)
+    return -q if (ia < 0) ^ (ib < 0) else q
+
+
+def _as_mod(a: int | float, b: int | float) -> int | float:
+    if isinstance(a, float) or isinstance(b, float):
+        return math.fmod(a, b)
+    ia, ib = int(a), int(b)
+    r = abs(ia) % abs(ib)
+    return -r if ia < 0 else r
 
 
 class HostMock:
@@ -1068,6 +1163,8 @@ class Transpiler:
             return "ASString()"
         if tname == "array<string>":
             return "ASArray()"
+        if tname == "array<int>":
+            return "ASIntArray()"
         if tname == "int" or tname == "uintptr":
             return "0"
         if tname == "double":
@@ -1184,6 +1281,9 @@ class Transpiler:
             elif g.type_name == "array<string>" and isinstance(g.init_expr, ArrayLit):
                 items = ", ".join(self._emit_expr(it, [], set()) for it in g.init_expr.items)
                 rhs = f"ASArray([{items}])"
+            elif g.type_name == "array<int>" and isinstance(g.init_expr, ArrayLit):
+                items = ", ".join(self._emit_expr(it, [], set()) for it in g.init_expr.items)
+                rhs = f"ASIntArray([{items}])"
             elif g.type_name == "string":
                 rhs = f"ASString.from_val({self._emit_expr(g.init_expr, [], set())})"
             else:
@@ -1241,7 +1341,7 @@ class Transpiler:
                     )
                 else:
                     lines.append(f"    {p.name} = ASString.from_val({p.name})")
-            elif p.type_name == "array<string>" and p.ref_mode == "":
+            elif p.type_name in ("array<string>", "array<int>") and p.ref_mode == "":
                 lines.append(f"    {p.name} = {p.name}.copy()")
             elif p.type_name in PRIMITIVE_TYPES and p.ref_mode in ("out", "inout"):
                 lines.append(f"    if not isinstance({p.name}, Box): {p.name} = Box({p.name})")
@@ -1307,6 +1407,12 @@ class Transpiler:
                         rhs = f"ASArray([{items}])"
                     else:
                         rhs = f"({self._emit_expr(init, scopes, boxed)}).copy()"
+                elif stmt.type_name == "array<int>":
+                    if isinstance(init, ArrayLit):
+                        items = ", ".join(self._emit_expr(it, scopes, boxed) for it in init.items)
+                        rhs = f"ASIntArray([{items}])"
+                    else:
+                        rhs = f"({self._emit_expr(init, scopes, boxed)}).copy()"
                 else:
                     rhs = self._emit_expr(init, scopes, boxed)
 
@@ -1365,7 +1471,7 @@ class Transpiler:
             expr_py = self._emit_expr(stmt.expr, scopes, boxed)
             if ret_type == "string":
                 return [f"{pad}return ASString.from_val({expr_py})"]
-            if ret_type == "array<string>":
+            if ret_type in ("array<string>", "array<int>"):
                 return [f"{pad}return ({expr_py}).copy()"]
             return [f"{pad}return {expr_py}"]
 
@@ -1404,7 +1510,7 @@ class Transpiler:
                         return [f"{pad}{py_name}.set({rhs})"]
                     if expr.op == "+=":
                         return [f"{pad}{py_name} += {rhs}"]
-                if tname == "array<string>" and expr.op == "=":
+                if tname in ("array<string>", "array<int>") and expr.op == "=":
                     return [f"{pad}{py_name} = ({rhs}).copy()"]
                 lhs = f"{py_name}.v" if (is_local and expr.target.name in boxed and tname in PRIMITIVE_TYPES) else py_name
                 return [f"{pad}{lhs} {expr.op} {rhs}"]
@@ -1443,6 +1549,10 @@ class Transpiler:
         if isinstance(expr, BinaryOp):
             l_py = self._emit_expr(expr.left, scopes, boxed)
             r_py = self._emit_expr(expr.right, scopes, boxed)
+            if expr.op == "/":
+                return f"_as_div({l_py}, {r_py})"
+            if expr.op == "%":
+                return f"_as_mod({l_py}, {r_py})"
             op = "and" if expr.op == "&&" else "or" if expr.op == "||" else expr.op
             return f"({l_py} {op} {r_py})"
         if isinstance(expr, TernaryOp):
@@ -1485,9 +1595,12 @@ class ASModule:
         self.ns: dict[str, Any] = {
             "ASString": ASString,
             "ASArray": ASArray,
+            "ASIntArray": ASIntArray,
             "JsonValue": JsonValue,
             "JsonReader": JsonReader,
             "Box": Box,
+            "_as_div": _as_div,
+            "_as_mod": _as_mod,
             "formatInt": _format_int,
             "HostIncTimeOut": self.host.HostIncTimeOut,
             "HostOpenConsole": self.host.HostOpenConsole,
@@ -1598,6 +1711,257 @@ def _walk_ast(node: Any, visitor: Callable[[Any], None]) -> None:
             _walk_ast(it, visitor)
 
 
+def _count_param_arity(params_str: str) -> tuple[int, int]:
+    s = params_str.strip()
+    if not s:
+        return (0, 0)
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    in_str = False
+    for ch in s:
+        if ch == '"':
+            in_str = not in_str
+            cur.append(ch)
+        elif not in_str and ch in "<([":
+            depth += 1
+            cur.append(ch)
+        elif not in_str and ch in ">)]":
+            depth -= 1
+            cur.append(ch)
+        elif not in_str and ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    max_a = len(parts)
+    min_a = sum(1 for p in parts if "=" not in p)
+    return (min_a, max_a)
+
+
+# Embedded PotPlayer api.txt allowlist & exact (min, max) arity tables so 100%
+# of API/arity checks run on CI without PotPlayer installed. Cross-checked
+# against live PotPlayer api.txt whenever available locally.
+EMBEDDED_POTPLAYER_HOST_GLOBALS: dict[str, list[tuple[int, int]]] = {
+    "HostGetAPIVersion": [(0, 0)],
+    "HostOpenConsole": [(0, 0)],
+    "HostPrintUTF8": [(1, 1)],
+    "HostPrintUTF16": [(1, 1)],
+    "HostGetVersion": [(0, 0)],
+    "HostCheckVersion": [(3, 3)],
+    "HostIsWin64": [(0, 0)],
+    "HostSleep": [(1, 1)],
+    "HostGetTickCount": [(0, 0)],
+    "HostIncTimeOut": [(1, 1)],
+    "HostCheckMediaFile": [(4, 4)],
+    "HostFileExist": [(1, 1)],
+    "HostFolderExist": [(1, 1)],
+    "HostFolderCreate": [(1, 1)],
+    "HostFolderDelete": [(1, 1)],
+    "HostGetScriptFolder": [(0, 0)],
+    "HostGetExtensionFolder": [(0, 0)],
+    "HostGetTempFolder": [(0, 0)],
+    "HostGetConfigFolder": [(0, 0)],
+    "HostGetExecuteFolder": [(0, 0)],
+    "HostGetExtension": [(1, 1)],
+    "HostMBCSToUTF8": [(1, 2)],
+    "HostMBCSToUTF16": [(1, 2)],
+    "HostUTF8ToMBCS": [(1, 2)],
+    "HostUTF16ToMBCS": [(1, 2)],
+    "HostUTF8ToUTF16": [(1, 1)],
+    "HostUTF16ToUTF8": [(1, 1)],
+    "HostUrlGetString": [(1, 5)],
+    "HostUrlGetStringWithAPI": [(1, 5)],
+    "HostOpenHTTP": [(1, 5)],
+    "HostOpenHTTPWithAPI": [(1, 5)],
+    "HostGetContentHTTP": [(1, 1)],
+    "HostGetHeaderHTTP": [(1, 1)],
+    "HostGetStatusHTTP": [(1, 1)],
+    "HostCloseHTTP": [(1, 1)],
+    "HostFileOpen": [(1, 1)],
+    "HostFileCreate": [(1, 1)],
+    "HostFileDelete": [(1, 1)],
+    "HostFileClose": [(1, 1)],
+    "HostFileSeek": [(2, 3)],
+    "HostFileLength": [(1, 1)],
+    "HostFileSetLength": [(2, 2)],
+    "HostFileReadBYTE": [(1, 1)],
+    "HostFileReadWORD": [(1, 1)],
+    "HostFileReadDWORD": [(1, 1)],
+    "HostFileReadQWORD": [(1, 1)],
+    "HostFileRead": [(2, 2)],
+    "HostFileWriteBYTE": [(2, 2)],
+    "HostFileWriteWORD": [(2, 2)],
+    "HostFileWriteDWORD": [(2, 2)],
+    "HostFileWriteQWORD": [(2, 2)],
+    "HostFileWrite": [(2, 2)],
+    "HostUrlEncode": [(1, 1)],
+    "HostUrlDecode": [(1, 1)],
+    "HostBase64Enc": [(1, 1)],
+    "HostBase64Dec": [(1, 1)],
+    "HostDecompress": [(1, 1)],
+    "HostGzipCompress": [(1, 1)],
+    "HostGzipDeflate": [(1, 1)],
+    "HostHashMD5": [(1, 1)],
+    "HostHashSHA": [(1, 1)],
+    "HostHashSHA1": [(1, 1)],
+    "HostHashSHA256": [(1, 1)],
+    "HostHashSHA384": [(1, 1)],
+    "HostHashSHA512": [(1, 1)],
+    "HostCompareMovieName": [(2, 2)],
+    "HostSaveString": [(2, 2)],
+    "HostLoadString": [(1, 2)],
+    "HostSaveInteger": [(2, 2)],
+    "HostLoadInteger": [(1, 2)],
+    "HostIso639LangName": [(0, 0)],
+    "HostIso3166CtryName": [(0, 0)],
+    "HostRegExpParse": [(2, 2), (3, 3)],
+    "HostRegExpRemove": [(2, 2)],
+    "HostFixFileName": [(1, 1)],
+    "HostLoadLibrary": [(1, 1)],
+    "HostGetProcAddress": [(2, 2)],
+    "HostFreeLibrary": [(1, 1)],
+    "HostCallProcAsync": [(2, 8)],
+    "HostCallProcInt": [(2, 8)],
+    "HostCallProcUIntPtr": [(2, 8)],
+    "HostCallProcUInt64": [(2, 8)],
+    "HostInt2UIntPtr": [(1, 1)],
+    "HostUInt2UIntPtr": [(1, 1)],
+    "HostString2UIntPtr": [(1, 1)],
+    "HostUIntPtr2String": [(1, 1)],
+    "HostExecuteProgram": [(2, 2)],
+    "HostFormatBitrate": [(1, 1)],
+    "HostSetUrlUserAgentHTTP": [(2, 2)],
+    "HostSetUrlHeaderHTTP": [(2, 2)],
+    "HostSetUrlRefererHTTP": [(2, 2)],
+    "HostSetUrlCookieHTTP": [(2, 2)],
+    "HostGetCookie": [(0, 0)],
+    "HostMessageBox": [(1, 5)],
+    "HostGetPlayingFileName": [(0, 0)],
+    "HostGetPlayingTitle": [(0, 0)],
+    "HostCreateThread": [(1, 2)],
+    "HostWaitThread": [(1, 2)],
+    "HostGetScriptFileName": [(0, 0)],
+}
+
+EMBEDDED_POTPLAYER_CLASS_METHODS: dict[str, dict[str, list[tuple[int, int]]]] = {
+    "string": {
+        "replace": [(2, 2)],
+        "Right": [(1, 1)],
+        "Left": [(1, 1)],
+        "TrimRight": [(0, 1)],
+        "TrimLeft": [(0, 1)],
+        "Trim": [(0, 1)],
+        "MakeLower": [(0, 0)],
+        "MakeUpper": [(0, 0)],
+    },
+    "JsonValue": {
+        "isNull": [(0, 0)],
+        "isBool": [(0, 0)],
+        "isInt": [(0, 0)],
+        "isUInt": [(0, 0)],
+        "isInt64": [(0, 0)],
+        "isUInt64": [(0, 0)],
+        "isFloat": [(0, 0)],
+        "isDouble": [(0, 0)],
+        "isNumeric": [(0, 0)],
+        "isIntegral": [(0, 0)],
+        "isString": [(0, 0)],
+        "isArray": [(0, 0)],
+        "isObject": [(0, 0)],
+        "canString": [(0, 0)],
+        "asInt": [(0, 0)],
+        "asUInt": [(0, 0)],
+        "asInt64": [(0, 0)],
+        "asUInt64": [(0, 0)],
+        "asFloat": [(0, 0)],
+        "asDouble": [(0, 0)],
+        "asBool": [(0, 0)],
+        "asString": [(0, 0)],
+        "size": [(0, 0)],
+        "getKeys": [(0, 0)],
+    },
+    "JsonReader": {
+        "parse": [(2, 2)],
+    },
+}
+
+
+def parse_potplayer_api_txt(
+    path: Path,
+) -> tuple[dict[str, list[tuple[int, int]]], dict[str, dict[str, list[tuple[int, int]]]]]:
+    """Parse PotPlayer api.txt into global Host* functions and built-in class methods."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    global_funcs: dict[str, list[tuple[int, int]]] = {}
+    class_methods: dict[str, dict[str, list[tuple[int, int]]]] = {}
+
+    section = "none"
+    current_class: str | None = None
+
+    func_sig_re = re.compile(
+        r"^(?!\s)(?:[\w<>@:\s]+\s+)?(Host[A-Za-z0-9_]+)\s*\(([^)]*)\)\s*$"
+    )
+    method_sig_re = re.compile(
+        r"^\t(?:[\w<>@:\s]+\s+)?@?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*(?:const)?\s*$"
+    )
+
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if "PotPlayer's builtin API" in line:
+            section = "globals"
+            current_class = None
+            continue
+        if "PotPlayer's builtin class" in line:
+            section = "classes"
+            current_class = None
+            continue
+        if "MediaPlayParse MetaData" in line or "Web page messages" in line:
+            section = "other"
+            current_class = None
+            continue
+
+        if section == "globals":
+            m = func_sig_re.match(line)
+            if m:
+                fname, params = m.group(1), m.group(2)
+                global_funcs.setdefault(fname, []).append(_count_param_arity(params))
+        elif section == "classes":
+            if line.startswith("------") and not line.startswith("--------"):
+                cname = line.lstrip("-").strip()
+                if cname:
+                    current_class = cname
+                    class_methods.setdefault(current_class, {})
+                continue
+            if line.startswith("------------------------"):
+                cname = line.lstrip("-").strip()
+                if cname in (
+                    "string",
+                    "IniFile",
+                    "FileVersion",
+                    "HttpClient",
+                    "FileIO",
+                    "Mutex",
+                    "LockGuard",
+                    "UniqueLock",
+                    "CondVar",
+                    "Event",
+                ):
+                    current_class = cname
+                    class_methods.setdefault(current_class, {})
+                else:
+                    current_class = None
+                continue
+            if current_class is not None:
+                m = method_sig_re.match(line)
+                if m:
+                    mname, params = m.group(1), m.group(2)
+                    class_methods[current_class].setdefault(mname, []).append(_count_param_arity(params))
+
+    return global_funcs, class_methods
+
+
 def _extract_readme_config(path: Path) -> dict[str, tuple[str, str]]:
     text = path.read_text(encoding="utf-8")
     m = re.search(r"```angelscript\s*\r?\n(.*?)```", text, re.DOTALL)
@@ -1686,6 +2050,8 @@ def run_static_checks(
                 ot = infer_type(expr.obj, env)
                 if ot == "array<string>":
                     return "string"
+                if ot == "array<int>":
+                    return "int"
                 if ot == "JsonValue":
                     return "JsonValue"
                 return "unknown"
@@ -1725,7 +2091,7 @@ def run_static_checks(
                 return
             if isinstance(node, IndexExpr):
                 t = infer_type(node.obj, env)
-                if t not in ("array<string>", "JsonValue"):
+                if t not in ("array<string>", "array<int>", "JsonValue"):
                     bad.append((fname, node.line, t))
                 walk_expr(node.obj, env, fname)
                 walk_expr(node.index, env, fname)
@@ -1974,12 +2340,292 @@ def run_static_checks(
             _walk_ast(func_map[fn_name].body, v2)
             assert assigned, f"{fn_name} must update/reset http_url_normalized"
 
+    def _build_api_allowlists(
+        host_globals: dict[str, list[tuple[int, int]]],
+        api_classes: dict[str, dict[str, list[tuple[int, int]]]],
+    ) -> tuple[dict[str, list[tuple[int, int]]], dict[str, dict[str, list[tuple[int, int]]]]]:
+        allowed_g: dict[str, list[tuple[int, int]]] = {
+            fname: list(arities) for fname, arities in host_globals.items()
+        }
+        allowed_g["formatInt"] = [(1, 3)]
+        allowed_g["formatUInt"] = [(1, 3)]
+        allowed_g["formatFloat"] = [(1, 4)]
+
+        for f in funcs_list:
+            min_a = sum(1 for p in f.params if p.default_expr is None)
+            max_a = len(f.params)
+            allowed_g.setdefault(f.name, []).append((min_a, max_a))
+
+        allowed_m: dict[str, dict[str, list[tuple[int, int]]]] = {
+            "string": {
+                "empty": [(0, 0)],
+                "isEmpty": [(0, 0)],
+                "length": [(0, 0)],
+                "substr": [(0, 2)],
+                "find": [(1, 2)],
+                "findFirst": [(1, 2)],
+                "findLast": [(1, 2)],
+                "findFirstOf": [(1, 2)],
+                "findLastOf": [(1, 2)],
+                "findFirstNotOf": [(1, 2)],
+                "findLastNotOf": [(1, 2)],
+            },
+            "array<string>": {
+                "size": [(0, 0)],
+                "length": [(0, 0)],
+                "isEmpty": [(0, 0)],
+                "insertLast": [(1, 1)],
+                "removeAt": [(1, 1)],
+                "erase": [(1, 1)],
+            },
+            "array<int>": {
+                "size": [(0, 0)],
+                "length": [(0, 0)],
+                "isEmpty": [(0, 0)],
+                "insertLast": [(1, 1)],
+                "removeAt": [(1, 1)],
+                "erase": [(1, 1)],
+            },
+        }
+        for cname, methods in api_classes.items():
+            bucket = allowed_m.setdefault(cname, {})
+            for mname, arities in methods.items():
+                if cname == "string" and mname in ("MakeLower", "MakeUpper"):
+                    continue
+                bucket.setdefault(mname, []).extend(arities)
+
+        return allowed_g, allowed_m
+
+    def _validate_api_calls(
+        allowed_g: dict[str, list[tuple[int, int]]],
+        allowed_m: dict[str, dict[str, list[tuple[int, int]]]],
+    ) -> tuple[int, int, list[str]]:
+        global_types: dict[str, str] = {g.name: g.type_name for g in globals_list}
+        func_ret_types: dict[str, str] = {f.name: f.ret_type for f in funcs_list}
+        func_ret_types.update({
+            "formatInt": "string",
+            "formatUInt": "string",
+            "formatFloat": "string",
+            "HostUrlEncode": "string",
+            "HostUrlDecode": "string",
+            "HostGetContentHTTP": "string",
+            "HostGetHeaderHTTP": "string",
+            "HostGetStatusHTTP": "int",
+            "HostOpenHTTP": "uintptr",
+            "HostOpenHTTPWithAPI": "uintptr",
+        })
+
+        def infer_expr_type(expr: Any, env: dict[str, str]) -> str | None:
+            if isinstance(expr, LitStr):
+                return "string"
+            if isinstance(expr, LitInt):
+                return "int"
+            if isinstance(expr, LitFloat):
+                return "double"
+            if isinstance(expr, LitBool):
+                return "bool"
+            if isinstance(expr, Ident):
+                return env.get(expr.name) or global_types.get(expr.name)
+            if isinstance(expr, CallExpr):
+                return func_ret_types.get(expr.name)
+            if isinstance(expr, IndexExpr):
+                base_t = infer_expr_type(expr.obj, env)
+                if base_t == "JsonValue":
+                    return "JsonValue"
+                if base_t == "array<string>":
+                    return "string"
+                if base_t == "array<int>":
+                    return "int"
+                return None
+            if isinstance(expr, MethodCallExpr):
+                rt = infer_expr_type(expr.obj, env)
+                if rt == "string":
+                    if expr.method in ("substr", "Left", "Right", "Trim", "TrimLeft", "TrimRight"):
+                        return "string"
+                    if expr.method in ("find", "findFirst", "findLast", "length", "replace"):
+                        return "int"
+                    if expr.method in ("empty", "isEmpty"):
+                        return "bool"
+                elif rt == "JsonValue":
+                    if expr.method == "asString":
+                        return "string"
+                    if expr.method in ("asInt", "asUInt", "asInt64", "asUInt64", "size"):
+                        return "int"
+                    if expr.method in ("asFloat", "asDouble"):
+                        return "double"
+                    if expr.method == "getKeys":
+                        return "array<string>"
+                    if expr.method.startswith("is") or expr.method in ("canString", "asBool"):
+                        return "bool"
+                elif rt == "JsonReader":
+                    if expr.method == "parse":
+                        return "bool"
+                elif rt in ("array<string>", "array<int>"):
+                    if expr.method in ("size", "length"):
+                        return "int"
+                    if expr.method == "isEmpty":
+                        return "bool"
+                return None
+            if isinstance(expr, BinaryOp) and expr.op == "+":
+                lt = infer_expr_type(expr.left, env)
+                rt = infer_expr_type(expr.right, env)
+                if lt == "string" or rt == "string":
+                    return "string"
+                if lt == "double" or rt == "double":
+                    return "double"
+                return lt or rt
+            if isinstance(expr, TernaryOp):
+                return infer_expr_type(expr.then_expr, env) or infer_expr_type(expr.else_expr, env)
+            return None
+
+        errs: list[str] = []
+        calls_cnt = 0
+        methods_cnt = 0
+
+        def visit_node(node: Any, env: dict[str, str]) -> None:
+            nonlocal calls_cnt, methods_cnt
+            if node is None:
+                return
+            if isinstance(node, Block):
+                sub = dict(env)
+                for st in node.stmts:
+                    visit_node(st, sub)
+                return
+            if isinstance(node, VarDecl):
+                for vname, init in node.decls:
+                    visit_node(init, env)
+                    env[vname] = node.type_name
+                return
+            if isinstance(node, IfStmt):
+                visit_node(node.cond, env)
+                visit_node(node.then_branch, dict(env))
+                visit_node(node.else_branch, dict(env))
+                return
+            if isinstance(node, WhileStmt):
+                visit_node(node.cond, env)
+                visit_node(node.body, dict(env))
+                return
+            if isinstance(node, ForStmt):
+                sub = dict(env)
+                visit_node(node.init, sub)
+                visit_node(node.cond, sub)
+                visit_node(node.step, sub)
+                visit_node(node.body, sub)
+                return
+            if isinstance(node, ReturnStmt):
+                visit_node(node.expr, env)
+                return
+            if isinstance(node, ExprStmt):
+                visit_node(node.expr, env)
+                return
+            if isinstance(node, CallExpr):
+                calls_cnt += 1
+                for a in node.args:
+                    visit_node(a, env)
+                if node.name not in allowed_g:
+                    errs.append(f"L{node.line}: unknown function '{node.name}'")
+                else:
+                    argc = len(node.args)
+                    if not any(lo <= argc <= hi for lo, hi in allowed_g[node.name]):
+                        errs.append(
+                            f"L{node.line}: '{node.name}' called with {argc} args, allowed {allowed_g[node.name]}"
+                        )
+                return
+            if isinstance(node, MethodCallExpr):
+                methods_cnt += 1
+                visit_node(node.obj, env)
+                for a in node.args:
+                    visit_node(a, env)
+                rtype = infer_expr_type(node.obj, env)
+                if rtype is None or rtype not in allowed_m:
+                    errs.append(f"L{node.line}: cannot resolve receiver type ({rtype}) for '.{node.method}()'")
+                elif node.method not in allowed_m[rtype]:
+                    errs.append(f"L{node.line}: unknown method '{rtype}.{node.method}()'")
+                else:
+                    argc = len(node.args)
+                    if not any(lo <= argc <= hi for lo, hi in allowed_m[rtype][node.method]):
+                        errs.append(
+                            f"L{node.line}: '{rtype}.{node.method}' called with {argc} args, allowed {allowed_m[rtype][node.method]}"
+                        )
+                return
+            if isinstance(node, UnaryOp):
+                visit_node(node.expr, env)
+            elif isinstance(node, BinaryOp):
+                visit_node(node.left, env)
+                visit_node(node.right, env)
+            elif isinstance(node, TernaryOp):
+                visit_node(node.cond, env)
+                visit_node(node.then_expr, env)
+                visit_node(node.else_expr, env)
+            elif isinstance(node, AssignOp):
+                visit_node(node.target, env)
+                visit_node(node.value, env)
+            elif isinstance(node, PostOp):
+                visit_node(node.target, env)
+            elif isinstance(node, IndexExpr):
+                visit_node(node.obj, env)
+                visit_node(node.index, env)
+            elif isinstance(node, ArrayLit):
+                for it in node.items:
+                    visit_node(it, env)
+
+        for g in globals_list:
+            visit_node(g.init_expr, {})
+        for f in funcs_list:
+            env = {p.name: p.type_name for p in f.params}
+            for p in f.params:
+                visit_node(p.default_expr, {})
+            visit_node(f.body, env)
+
+        return calls_cnt, methods_cnt, errs
+
+    def check_embedded_api_allowlist() -> None:
+        allowed_g, allowed_m = _build_api_allowlists(
+            EMBEDDED_POTPLAYER_HOST_GLOBALS,
+            EMBEDDED_POTPLAYER_CLASS_METHODS,
+        )
+        calls_cnt, methods_cnt, errs = _validate_api_calls(allowed_g, allowed_m)
+        assert calls_cnt > 0 and methods_cnt > 0, (
+            f"Expected non-zero calls checked, got calls={calls_cnt}, methods={methods_cnt}"
+        )
+        assert not errs, f"API allowlist/arity violations ({len(errs)}): {'; '.join(errs[:8])}"
+
+    def check_live_api_txt_cross_check() -> None:
+        live_host_globals, live_api_classes = parse_potplayer_api_txt(API_TXT)
+        drift: list[str] = []
+        for fname, arities in EMBEDDED_POTPLAYER_HOST_GLOBALS.items():
+            if fname not in live_host_globals:
+                drift.append(f"missing global {fname} in live api.txt")
+            elif live_host_globals[fname] != arities:
+                drift.append(f"global {fname} arity mismatch: embedded={arities}, live={live_host_globals[fname]}")
+        for cname, methods in EMBEDDED_POTPLAYER_CLASS_METHODS.items():
+            if cname not in live_api_classes:
+                drift.append(f"missing class {cname} in live api.txt")
+                continue
+            for mname, arities in methods.items():
+                if mname not in live_api_classes[cname]:
+                    drift.append(f"missing method {cname}.{mname} in live api.txt")
+                elif live_api_classes[cname][mname] != arities:
+                    drift.append(
+                        f"method {cname}.{mname} arity mismatch: embedded={arities}, live={live_api_classes[cname][mname]}"
+                    )
+        assert not drift, f"Embedded api.txt drift vs {API_TXT}: {'; '.join(drift[:8])}"
+
+        live_g, live_m = _build_api_allowlists(live_host_globals, live_api_classes)
+        _, _, live_errs = _validate_api_calls(live_g, live_m)
+        assert not live_errs, f"Live api.txt call violations: {'; '.join(live_errs[:8])}"
+
     runner.check("UTF-8 with BOM (EF BB BF) and valid UTF-8", check_bom_and_utf8)
     runner.check("Pure CRLF line endings (0 bare LF, 0 bare CR)", check_pure_crlf)
     runner.check("Zero forbidden APIs (.MakeLower, uint8, .resize, .removeLast)", check_forbidden_apis)
     runner.check("Lexer-aware balanced {}, (), []", check_balanced_delimiters)
     runner.check("Zero string indexing (s[i] on string variables)", check_no_string_indexing)
     runner.check("All required PotPlayer API callbacks and signatures", check_potplayer_callbacks)
+    runner.check("PotPlayer api.txt embedded allowlist & exact arity for all calls/methods", check_embedded_api_allowlist)
+    if API_TXT.is_file():
+        runner.check("Live PotPlayer api.txt cross-check matches embedded allowlist & all calls", check_live_api_txt_cross_check)
+    else:
+        print(f"  [INFO] Local PotPlayer api.txt not present ({API_TXT}); skipped optional live cross-check")
     runner.check('BuildPostBody includes "stream": false', check_stream_false)
     runner.check("HostOpenHTTP(..., true) and balanced HostCloseHTTP", check_http_handle_balance)
     runner.check("OnFinalize() calls ServerLogout()", check_on_finalize)
@@ -2206,6 +2852,16 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert body2["frequency_penalty"] == 0
         assert body2["presence_penalty"] == 0
 
+        # M5: RequestTopP = "0" / "0.0" falls back to "0.9" (exclusiveMin=true), while "1" / "0.5" emit cleanly
+        for zero_top_p in ("0", "0.0"):
+            mod.set_str("RequestTopP", zero_top_p)
+            body_tp0 = json.loads(mod.call("BuildPostBody", s("sys"), s("hello")).to_str())
+            assert body_tp0["top_p"] == 0.9, f"RequestTopP={zero_top_p!r} should fall back to 0.9, got {body_tp0['top_p']!r}"
+        mod.set_str("RequestTopP", "1")
+        assert json.loads(mod.call("BuildPostBody", s("sys"), s("hello")).to_str())["top_p"] == 1
+        mod.set_str("RequestTopP", "0.5")
+        assert json.loads(mod.call("BuildPostBody", s("sys"), s("hello")).to_str())["top_p"] == 0.5
+
         # EscapeJson escapes \, ", and all control chars 0x00..0x1F
         ctrl = bytes([0x5C, 0x22] + list(range(0x00, 0x20)))
         escaped = mod.call("EscapeJson", s(ctrl)).to_str()
@@ -2249,6 +2905,19 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
             # Hyphenated query parameters (L1)
             ("https://api.example.com/v1?x-api-key=mysecret999&foo=1", "mysecret999"),
             ("https://api.example.com/v1?x-auth-token=authtok888&foo=1", "authtok888"),
+            # Round 5 H1: Bearer token= / key= / api_key=
+            ('Invalid header: Bearer token="my-super-secret-123"', "my-super-secret-123"),
+            (r'{"error": "Invalid Bearer token=\"secret123\""}', "secret123"),
+            ('Bearer key="SECRET"', "SECRET"),
+            ('Bearer api_key="SECRET"', "SECRET"),
+            # Round 5 H2: URL userinfo containing single quotes & JSON-escaped slashes
+            ("http://alice:p'ass123@localhost:1234/v1", "p'ass123"),
+            (r"https:\/\/user:p'ass@host\/v1", "p'ass"),
+            ("'http://alice:pass@localhost:1234'", "pass"),
+            # Round 5 L1: Quoted key=value forms
+            ('"api_key"="secret999"', "secret999"),
+            ("'api_key'='secret999'", "secret999"),
+            (r'\"api_key\"=\"secret999\"', "secret999"),
             # Provider tokens
             ("err sk-lm-abcdef123456", "abcdef123456"),
             ("err sk-or-v1-abcdef123", "abcdef123"),
@@ -2278,6 +2947,11 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         short_res = mod.call("RedactSecrets", s("code sk-abc ok")).to_str()
         if short_res != "code sk-abc ok":
             problems.append(f"Short sk- altered: {short_res!r}")
+
+        # Round 5 H2: single-quoted URL preserves outer single quotes
+        sq_url_red = mod.call("RedactSecrets", s("'http://alice:pass@localhost:1234'")).to_str()
+        if sq_url_red != "'http://[REDACTED]@localhost:1234'":
+            problems.append(f"Single-quoted URL outer quotes corrupted: {sq_url_red!r}")
 
         assert not problems, "; ".join(problems)
 
@@ -2406,6 +3080,17 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.call("getErrorMessage", parse_jv({"error": {"type": "invalid_request"}})).to_str() == "invalid_request"
         assert mod.call("getErrorMessage", parse_jv({"message": "http200 err msg"})).to_str() == "http200 err msg"
 
+        # Round 5 M1: 64-bit int code (no overflow), bool code (not "1"), error.msg, detail obj/array, empty choices
+        assert mod.call("ExtractErrorObjectMessage", parse_jv({"code": 999999999999})).to_str() == "999999999999"
+        assert mod.call("ExtractErrorObjectMessage", parse_jv({"code": True})).to_str() == ""
+        assert mod.call("ExtractErrorObjectMessage", parse_jv({"code": False})).to_str() == ""
+        assert mod.call("ExtractErrorObjectMessage", parse_jv({"msg": "short msg error"})).to_str() == "short msg error"
+        assert mod.call("getErrorMessage", parse_jv({"detail": {"message": "detail object error"}})).to_str() == "detail object error"
+        assert mod.call("getErrorMessage", parse_jv({"detail": [{"message": "detail item 0"}]})).to_str() == "detail item 0"
+        assert mod.call("getErrorMessage", parse_jv({"detail": [{}, "detail item 1"]})).to_str() == "detail item 1"
+        assert mod.call("getErrorMessage", parse_jv({"choices": [], "detail": "empty choices detail"})).to_str() == "empty choices detail"
+        assert mod.call("getErrorMessage", parse_jv({"choices": [], "message": "empty choices message"})).to_str() == "empty choices message"
+
         # getFinishReason priority: error / content_filter > length > first
         assert mod.call(
             "getFinishReason",
@@ -2449,6 +3134,53 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         # Non-SSE returns False
         assert mod.call("TryParseSseResponse", s("<html>502 Bad Gateway</html>"), True, 502, out_content, out_err) is False
 
+        # Round 5 H4: SSE delta+summary deduplication, multi-line data:, event: error, indented rejection, [DONE]-only
+        sse_dedup = (
+            'data: {"choices":[{"delta":{"content":"안"}}]}\n\n'
+            'data: {"choices":[{"delta":{"content":"녕"}}]}\n\n'
+            'data: {"choices":[{"message":{"content":"안녕"},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_dedup), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "안녕", f"Expected deduplicated '안녕', got {out_content.to_str()!r}"
+        assert out_err.to_str() == ""
+
+        sse_multiline = (
+            'data: {"choices":[\n'
+            'data:   {"delta":{"content":"멀티라인"}}\n'
+            "data: ]}\n\n"
+            "data: [DONE]\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_multiline), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "멀티라인"
+        assert out_err.to_str() == ""
+
+        sse_err_after_delta = (
+            'data: {"choices":[{"delta":{"content":"부분"}}]}\n\n'
+            "event: error\n"
+            "data: upstream overloaded\n\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_err_after_delta), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "", f"Partial text leaked on event: error: {out_content.to_str()!r}"
+        assert "upstream overloaded" in out_err.to_str()
+
+        sse_err_json = 'event: error\ndata: {"status":"overloaded"}\n\n'
+        assert mod.call("TryParseSseResponse", s(sse_err_json), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == ""
+        assert "overloaded" in out_err.to_str()
+
+        sse_429_err = "event: error\ndata: rate limit exceeded\n\n"
+        assert mod.call("TryParseSseResponse", s(sse_429_err), True, 429, out_content, out_err) is True
+        assert out_content.to_str() == ""
+        assert out_err.to_str() == "HTTP 429 API error: rate limit exceeded"
+
+        sse_indented = '  data: {"choices":[{"delta":{"content":"nope"}}]}\n'
+        assert mod.call("TryParseSseResponse", s(sse_indented), False, 200, out_content, out_err) is False
+
+        assert mod.call("TryParseSseResponse", s("data: [DONE]\n"), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == ""
+        assert out_err.to_str() == "No translation content in response."
+
     def test_markup_cleanup_and_quality_gate() -> None:
         mod.reset()
         # FindHtmlTagEnd 2048-char cap performance
@@ -2459,21 +3191,32 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert end_idx == -1
         assert elapsed < 0.5, f"FindHtmlTagEnd(10KB) took {elapsed:.3f}s"
 
-        # HasInvalidProtectedTokens: EN<->KO reordering passes, missing/duplicate fail
+        # HasInvalidProtectedTokens (Round 5 M3): EN<->KO reordering passes; missing/duplicate/inverted fail
         toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__"), s("__POT_TAG_D__")])
-        reordered = s("__POT_TAG_C__세계__POT_TAG_D__ __POT_TAG_A__안녕__POT_TAG_B__")
-        assert mod.call("HasInvalidProtectedTokens", reordered, toks) is False
+        parts = ASArray([s("<i>"), s("</i>"), s("<b>"), s("</b>")])
+        reordered = s("__POT_TAG_C__그 책을__POT_TAG_D__ __POT_TAG_A__앨리스에게__POT_TAG_B__")
+        assert mod.call("HasInvalidProtectedTokens", reordered, toks, parts) is False
         missing = s("__POT_TAG_A__안녕__POT_TAG_B__ __POT_TAG_C__세계")
-        assert mod.call("HasInvalidProtectedTokens", missing, toks) is True
+        assert mod.call("HasInvalidProtectedTokens", missing, toks, parts) is True
         dup = s("__POT_TAG_A__안녕__POT_TAG_B__ __POT_TAG_C__세계__POT_TAG_D__ __POT_TAG_A__")
-        assert mod.call("HasInvalidProtectedTokens", dup, toks) is True
+        assert mod.call("HasInvalidProtectedTokens", dup, toks, parts) is True
+        ab_toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__")])
+        ab_parts = ASArray([s("<i>"), s("</i>")])
+        inverted = s("__POT_TAG_B__안녕__POT_TAG_A__")
+        assert mod.call("HasInvalidProtectedTokens", inverted, ab_toks, ab_parts) is True
+        # Hallucinated placeholder tokens (M3)
+        for bad_tok_text in ("안녕 __POT_TAG_1__", "안녕 __POT_TAG_ZZZ__", "안녕 __pot_tag_a__", "안녕 __POT_TAG__POT_TAG_99__"):
+            assert mod.call("HasUnexpectedProtectedToken", s(bad_tok_text), s("<i>Hello</i>"), ab_toks) is True, (
+                f"Expected hallucinated token detection for {bad_tok_text!r}"
+            )
 
-        # StripReasoningTag + HasUnclosedThinkingTag + O(N) perf
+        # StripReasoningTag + HasUnclosedThinkingTag + O(N) perf (Round 5 H6)
         assert mod.call("StripReasoningTag", s("<THINK>hmm</THINK>안녕"), s("<think>"), s("</think>")).to_str() == "안녕"
         assert mod.call("StripReasoningTag", s("a<think>x</think>b<think>y</think>c"), s("<think>"), s("</think>")).to_str() == "abc"
         assert mod.call("StripReasoningTag", s("stray reasoning</think>실제 자막"), s("<think>"), s("</think>")).to_str() == "실제 자막"
-        assert mod.call("StripReasoningTag", s("<think>never closed"), s("<think>"), s("</think>")).to_str() == ""
+        assert mod.call("StripReasoningTag", s("<think>never closed"), s("<think>"), s("</think>")).to_str() == "<think>never closed"
         assert mod.call("HasUnclosedThinkingTag", s("부분 번역 <think>still thinking")) is True
+        assert mod.call("HasUnclosedThinkingTag", s("Prefix<think>secret</thought>Answer")) is True
         assert mod.call("HasUnclosedThinkingTag", s("<think>done</think>안녕")) is False
 
         t0 = time.perf_counter()
@@ -2483,8 +3226,9 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert stripped_many == "끝"
         assert elapsed_think < 0.5, f"StripReasoningTag(5000 pairs) took {elapsed_think:.3f}s"
 
-        # StripMarkdownCodeFence
+        # StripMarkdownCodeFence (Round 5 M4)
         assert mod.call("StripMarkdownCodeFence", s("```\n안녕\n```"), s("Korean")).to_str() == "안녕"
+        assert mod.call("StripMarkdownCodeFence", s("```ko\n안녕하세요\n```"), s("Korean")).to_str() == "안녕하세요"
         assert mod.call("StripMarkdownCodeFence", s("```srt\n안녕\n```"), s("Korean")).to_str() == "안녕"
         assert mod.call("StripMarkdownCodeFence", s("````\n안녕\n````"), s("Korean")).to_str() == "안녕"
         assert mod.call("StripMarkdownCodeFence", s("```__POT_TAG_A__\n안녕__POT_TAG_B__```"), s("Korean")).to_str() == "__POT_TAG_A__\n안녕__POT_TAG_B__"
@@ -2493,45 +3237,61 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         multi_fence = "```\nA\n```\n```\nB\n```"
         assert mod.call("StripMarkdownCodeFence", s(multi_fence), s("Korean")).to_str() == multi_fence
 
-        # FindHereIsWrapperEnd
-        assert mod.call("FindHereIsWrapperEnd", s("Here is the translation: 안녕"), s("Korean")) > 0
-        assert mod.call("FindHereIsWrapperEnd", s("Here's the Korean: 안녕"), s("Korean")) > 0
-        assert mod.call("FindHereIsWrapperEnd", s("Here is the polished diamond: take it."), s("English")) == -1
-        assert mod.call("FindHereIsWrapperEnd", s("Here is the text: meet me at 5."), s("English")) == -1
-        assert mod.call("FindHereIsWrapperEnd", s("Here's the result: positive."), s("English")) == -1
-        assert mod.call("FindHereIsWrapperEnd", s("Here is the English teacher: Mr. Kim."), s("English")) == -1
+        # FindHereIsWrapperEnd & IsEnglishColonSafeguard & mixed-case <Br> (Round 5 M4)
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the translation: 안녕"), s("Korean"), s("Hello")) > 0
+        assert mod.call("FindHereIsWrapperEnd", s("Here's the Korean: 안녕"), s("Korean"), s("Hello")) > 0
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the polished diamond: take it."), s("English"), s("x")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the text: meet me at 5."), s("English"), s("x")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here's the result: positive."), s("English"), s("x")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the English teacher: Mr. Kim."), s("English"), s("x")) == -1
+        assert mod.call("FindHereIsWrapperEnd", s("Here is the final version: v2"), s("English"), s("최종 버전: v2")) == -1
+        assert mod.call("CleanTranslatedText", s("Here is the final version: v2"), s("English"), s("최종 버전: v2")).to_str() == "Here is the final version: v2"
+        assert mod.call("CleanTranslatedText", s("Translation: Hello"), s("English"), s("번역: 안녕")).to_str() == "Translation: Hello"
+        assert mod.call("HasInstructionalWrapper", s("Translation: Hello"), s("English"), s("번역: 안녕")) is False
+        assert mod.call("CleanTranslatedText", s("Output: 42"), s("English"), s("출력: 42")).to_str() == "Output: 42"
+        assert mod.call("HasInstructionalWrapper", s("Output: 42"), s("English"), s("출력: 42")) is False
+        assert mod.call("StripInstructionalPrefix", s("Translation: Hello"), s("English"), s("번역: 안녕")).to_str() == "Translation: Hello"
+        assert mod.call("CleanTranslatedText", s("Line 1<Br>Line 2<Br />Line 3"), s("English"), s("Line 1\nLine 2\nLine 3")).to_str() == "Line 1\nLine 2\nLine 3"
 
-        # GetQualityDefectScore & IsInvalidCleanedOutput
-        ab_toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__")])
+        # GetQualityDefectScore & IsInvalidCleanedOutput (Round 5 signatures)
         markup_only = s("__POT_TAG_A____POT_TAG_B__")
-        assert mod.call("GetQualityDefectScore", markup_only, markup_only, s("<i>hi</i>"), ab_toks, s("Korean")) == 90
-        assert mod.call("IsInvalidCleanedOutput", markup_only, ab_toks, s("<i>hi</i>"), s("Korean")) is True
+        assert mod.call("GetQualityDefectScore", markup_only, markup_only, s("<i>hi</i>"), ab_toks, ab_parts, s("Korean")) == 90
+        assert mod.call("IsInvalidCleanedOutput", markup_only, ab_toks, ab_parts, s("<i>hi</i>"), s("Korean")) is True
 
-        # Surviving wrapper / URL-encode in cleaned (+30) > stripped from visibleRaw (+10)
+        # Cleanly stripped wrapper returns score 0 (NO wasted retry!) vs surviving wrapper (+30)
         empty_toks = ASArray()
+        empty_parts = ASArray()
         score_stripped_wrap = mod.call(
-            "GetQualityDefectScore", s("Translation: 안녕"), s("안녕"), s("hi"), empty_toks, s("Korean")
+            "GetQualityDefectScore", s("Translation: 안녕"), s("안녕"), s("hi"), empty_toks, empty_parts, s("Korean")
         )
         score_surviving_wrap = mod.call(
-            "GetQualityDefectScore", s("```\nA\n```\n```\nB\n```"), s("```\nA\n```\n```\nB\n```"), s("hi"), empty_toks, s("Korean")
+            "GetQualityDefectScore", s("```\nA\n```\n```\nB\n```"), s("```\nA\n```\n```\nB\n```"), s("hi"), empty_toks, empty_parts, s("Korean")
         )
-        assert score_stripped_wrap == 10
+        assert score_stripped_wrap == 0, f"Expected score 0 for cleanly stripped wrapper, got {score_stripped_wrap}"
+        assert mod.call("NeedsQualityRetry", s("Translation: 안녕"), s("안녕"), s("hi"), empty_toks, empty_parts, s("Korean")) is False
         assert score_surviving_wrap == 30 and score_surviving_wrap > score_stripped_wrap
 
         score_stripped_url = mod.call(
-            "GetQualityDefectScore", s("안녕%20하세요"), s("안녕 하세요"), s("hi"), empty_toks, s("Korean")
+            "GetQualityDefectScore", s("안녕%20하세요"), s("안녕 하세요"), s("hi"), empty_toks, empty_parts, s("Korean")
         )
         score_surviving_url = mod.call(
-            "GetQualityDefectScore", s("안녕%20하세요"), s("안녕%20하세요"), s("hi"), empty_toks, s("Korean")
+            "GetQualityDefectScore", s("안녕%20하세요"), s("안녕%20하세요"), s("hi"), empty_toks, empty_parts, s("Korean")
         )
         assert score_stripped_url == 10
         assert score_surviving_url == 30 and score_surviving_url > score_stripped_url
 
-        # Unclosed <think> adds +20
-        score_unclosed = mod.call(
-            "GetQualityDefectScore", s("안녕<think>oops"), s("안녕"), s("hi"), empty_toks, s("Korean")
+        # Unclosed <think>: preserved in cleaned -> +30 wrapper + +20 unclosed = 50, invalid=True
+        cleaned_unclosed = mod.call("CleanTranslatedText", s("안녕<think>oops"), s("Korean"), s("hi"))
+        assert cleaned_unclosed.to_str() == "안녕<think>oops"
+        assert mod.call("IsInvalidCleanedOutput", cleaned_unclosed, empty_toks, empty_parts, s("hi"), s("Korean")) is True
+        score_unclosed_full = mod.call(
+            "GetQualityDefectScore", s("안녕<think>oops"), cleaned_unclosed, s("hi"), empty_toks, empty_parts, s("Korean")
         )
-        assert score_unclosed == 20
+        assert score_unclosed_full == 50
+        score_unclosed_raw_only = mod.call(
+            "GetQualityDefectScore", s("안녕<think>oops"), s("안녕"), s("hi"), empty_toks, empty_parts, s("Korean")
+        )
+        assert score_unclosed_raw_only == 20
 
         # End-to-end quality retry: attempt 1 broken multi-fence, attempt 2 clean -> attempt 2 wins
         assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
@@ -2616,6 +3376,19 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         err_502_json = mod.get("last_error").to_str()
         assert res_502_json == ""
         assert err_502_json == "HTTP error 502.", f"Unexpected 502 JSON error: {err_502_json!r}"
+        assert not mod.host.open_handles
+
+        # Round 5 L2: Empty HTTP body error messages (status=0 vs status=200)
+        mod.host.reset()
+        mod.host.queue_response(0, "")
+        assert mod.call("SendTranslationRequest", s("http://localhost:1234/"), header, s("sys"), s("hello")).to_str() == ""
+        assert mod.get("last_error").to_str() == "Empty HTTP response (request timed out or connection failed)."
+        assert not mod.host.open_handles
+
+        mod.host.reset()
+        mod.host.queue_response(200, "   ")
+        assert mod.call("SendTranslationRequest", s("http://localhost:1234/"), header, s("sys"), s("hello")).to_str() == ""
+        assert mod.get("last_error").to_str() == "Empty HTTP response (status 200)."
         assert not mod.host.open_handles
 
         # 1 MiB response cap: 1048576 bytes allowed vs 1048577 bytes rejected
@@ -2794,23 +3567,187 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.get("CacheKeys").size() == 0
         assert mod.get("CacheValues").size() == 0
 
+    def test_runtime_semantics() -> None:
+        # Verify updated AngelScript runtime semantics directly
+        txt = s("abcdef")
+        assert txt.substr(-1, 2).to_str() == ""
+        assert txt.substr(2, -1).to_str() == "cdef"
+        assert txt.substr(2, 0).to_str() == ""
+        assert txt.substr(2).to_str() == "cdef"
+        assert txt.find(s("a"), -1) == -1
+        assert txt.find(s("c"), 2) == 2
+
+        arr = ASIntArray([10, 20])
+        arr.insertLast(30)
+        assert arr.size() == 3 and arr[2] == 30
+        arr[1] = 25
+        arr.removeAt(0)
+        assert arr.to_list() == [25, 30]
+        arr.erase(1)
+        assert arr.to_list() == [25]
+
+        # JsonValue int32 / int64 / bool / wrong-container safety
+        assert JsonValue(True).isInt() is False
+        assert JsonValue(True).isInt64() is False
+        assert JsonValue(True).isIntegral() is False
+        assert JsonValue(2147483647).isInt() is True
+        assert JsonValue(-2147483648).isInt() is True
+        assert JsonValue(2147483648).isInt() is False
+        assert JsonValue(2147483648).isInt64() is True
+        assert JsonValue(2147483648).asInt64() == 2147483648
+        assert JsonValue(None)[s("missing")].isNull() is True
+        assert JsonValue(None)[0].isNull() is True
+        for bad_access in (
+            lambda: JsonValue([1, 2])[s("k")],
+            lambda: JsonValue({"a": 1})[0],
+            lambda: JsonValue("str")[0],
+            lambda: JsonValue(123)[s("k")],
+        ):
+            raised = False
+            try:
+                bad_access()
+            except AssertionError:
+                raised = True
+            assert raised, "Expected AssertionError on non-null wrong-container JsonValue indexing"
+
+        # Truncating int division & dividend-signed remainder vs float division
+        assert _as_div(-7, 2) == -3 and _as_mod(-7, 2) == -1
+        assert _as_div(7, -2) == -3 and _as_mod(7, -2) == 1
+        assert _as_div(-7, -2) == 3 and _as_mod(-7, -2) == -1
+        assert _as_div(7.0, 2) == 3.5
+
+    def test_round5_markup_and_ass_escapes() -> None:
+        mod.reset()
+
+        # M2: Non-HTML angle brackets remain unprotected
+        for plain in ("<cough> Excuse me", "<Door slams> Who is there?", "Check if x<y and a>b"):
+            toks, parts = ASArray(), ASArray()
+            out = mod.call("ProtectMarkup", s(plain), toks, parts).to_str()
+            assert toks.size() == 0 and parts.size() == 0, f"Unexpected protection for {plain!r}: {parts.to_list()}"
+            assert out == plain
+
+        # M2: WebVTT <v O'Brien> / <v O'Malley> protected & restored cleanly
+        vtt = "<v O'Brien>Hello</v> <v O'Malley>Hi</v>"
+        toks, parts = ASArray(), ASArray()
+        prot_vtt = mod.call("ProtectMarkup", s(vtt), toks, parts).to_str()
+        assert parts.to_list() == ["<v O'Brien>", "</v>", "<v O'Malley>", "</v>"]
+        assert mod.call("RestoreMarkup", s(prot_vtt), toks, parts).to_str() == vtt
+
+        # M2: ASS \N protected, Windows path C:\New\file unprotected, Warning:\N protected, \n/\h protected with {\an8}
+        toks, parts = ASArray(), ASArray()
+        prot_nl = mod.call("ProtectMarkup", s(r"Line one\NLine two"), toks, parts).to_str()
+        assert parts.to_list() == [r"\N"]
+        assert mod.call("RestoreMarkup", s(prot_nl), toks, parts).to_str() == r"Line one\NLine two"
+
+        toks, parts = ASArray(), ASArray()
+        prot_path = mod.call("ProtectMarkup", s(r"C:\New\file"), toks, parts).to_str()
+        assert parts.size() == 0 and prot_path == r"C:\New\file"
+
+        toks, parts = ASArray(), ASArray()
+        prot_warn = mod.call("ProtectMarkup", s(r"Warning:\N"), toks, parts).to_str()
+        assert parts.to_list() == [r"\N"]
+        assert mod.call("RestoreMarkup", s(prot_warn), toks, parts).to_str() == r"Warning:\N"
+
+        toks, parts = ASArray(), ASArray()
+        prot_ass = mod.call("ProtectMarkup", s(r"{\an8}Line\nwith\hspace"), toks, parts).to_str()
+        assert parts.to_list() == [r"{\an8}", r"\n", r"\h"]
+        assert mod.call("RestoreMarkup", s(prot_ass), toks, parts).to_str() == r"{\an8}Line\nwith\hspace"
+
+    def test_round5_url_encoding_thinking_and_retry_guards() -> None:
+        mod.reset()
+        empty_toks, empty_parts = ASArray(), ASArray()
+
+        # H5: Turkish percentages & HTTP URLs stay uncorrupted with score 0
+        tr_text = "İndirim %20 ve %25"
+        tr_orig = "Discount 20% and 25%"
+        assert mod.call("ContainsUrlEncodedToken", s(tr_text), s(tr_orig)) is False
+        tr_clean = mod.call("CleanTranslatedText", s(tr_text), s("Turkish"), s(tr_orig))
+        assert tr_clean.to_str() == tr_text
+        assert mod.call("GetQualityDefectScore", s(tr_text), tr_clean, s(tr_orig), empty_toks, empty_parts, s("Turkish")) == 0
+
+        url_text = "Visit https://example.com/my%20file"
+        assert mod.call("ContainsUrlEncodedToken", s(url_text), s(url_text)) is False
+        url_clean = mod.call("CleanTranslatedText", s(url_text), s("English"), s(url_text))
+        assert url_clean.to_str() == url_text
+        assert mod.call("GetQualityDefectScore", s(url_text), url_clean, s(url_text), empty_toks, empty_parts, s("English")) == 0
+
+        # H5: New URL-encoded Korean %EC%95%88%EB%85%95 IS detected as invalid
+        encoded_ko = "%EC%95%88%EB%85%95"
+        assert mod.call("ContainsUrlEncodedToken", s(encoded_ko), s("Hello")) is True
+        assert mod.call("IsInvalidCleanedOutput", s(encoded_ko), empty_toks, empty_parts, s("Hello"), s("Korean")) is True
+
+        # H6: Unclosed / mismatched thinking tags rejected even with EnableQualityRetry = false (not returned or cached)
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.set_val("EnableQualityRetry", False)
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "Partial <think>unclosed reasoning"}}]})
+        )
+        out_h6_a = mod.call("Translate", s("Hello"), s("English"), s("Korean")).to_str()
+        assert out_h6_a == "", f"Unclosed <think> should be rejected, got {out_h6_a!r}"
+        assert mod.get("CacheKeys").size() == 0
+        assert len(mod.host.requests) == 1
+
+        mod.host.reset()
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "Prefix<think>secret</thought>Answer"}}]})
+        )
+        out_h6_b = mod.call("Translate", s("World"), s("English"), s("Korean")).to_str()
+        assert out_h6_b == "", f"Mismatched <think>...</thought> should be rejected, got {out_h6_b!r}"
+        assert mod.get("CacheKeys").size() == 0
+
+        # H3 + M6: Conditional placeholder prompt, zero wasted retry on clean wrapper salvage,
+        # and retry loop NEVER overwrites a valid ret with an invalid retry
+        mod.reset()
+        prompt_no_tok = mod.call("BuildSystemPrompt", s("Translate to Korean."), False, False).to_str()
+        prompt_with_tok = mod.call("BuildSystemPrompt", s("Translate to Korean."), False, True).to_str()
+        assert "__POT_TAG_A__" not in prompt_no_tok
+        assert "__POT_TAG_A__" in prompt_with_tok
+
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "Translation: 안녕하세요"}}]})
+        )
+        out_salvaged = mod.call("Translate", s("Hello there"), s("English"), s("Korean")).to_str()
+        assert out_salvaged == "안녕하세요", f"Expected '안녕하세요', got {out_salvaged!r}"
+        assert len(mod.host.requests) == 1, f"Expected 1 HTTP call (no wasted retry), got {len(mod.host.requests)}"
+
+        # Attempt 1: raw URL-encoded -> cleaned valid ("안녕 하세요"), triggers retry (score 10).
+        # Attempt 2: invalid hallucinated placeholder ("안녕 __POT_TAG_Z__") -> MUST NOT overwrite valid ret!
+        mod.host.reset()
+        mod.call("ClearCache")
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "안녕%20하세요"}}]})
+        )
+        mod.host.queue_response(
+            200, json.dumps({"choices": [{"message": {"content": "안녕 __POT_TAG_Z__"}}]})
+        )
+        out_keep_valid = mod.call("Translate", s("Good morning"), s("English"), s("Korean")).to_str()
+        assert out_keep_valid == "안녕 하세요", f"Valid attempt 1 must be preserved over invalid retry, got {out_keep_valid!r}"
+        assert len(mod.host.requests) == 2
+
+    runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
     runner.check("NormalizeBaseUrl + IsNumericOrHexIpv4LikeHost + IsValidUrlPath", test_normalize_base_url)
     runner.check("/v1/v1 idempotency (ServerLogin -> Translate -> SendTranslationRequest) & OnFinalize", test_v1_v1_idempotency_end_to_end)
     runner.check("HasOption / GetOptionValue / ServerLogin option parsing", test_options_and_server_login)
-    runner.check("SanitizeJsonNumber / BuildPostBody / EscapeJson", test_json_numbers_and_post_body)
-    runner.check("RedactSecrets (secrets, headers, URLs, provider tokens, idempotency)", test_redact_secrets)
+    runner.check("SanitizeJsonNumber / BuildPostBody (M5 top_p) / EscapeJson", test_json_numbers_and_post_body)
+    runner.check("RedactSecrets (H1 Bearer, H2 URL quotes, L1 quoted=, headers, tokens, idempotency)", test_redact_secrets)
     runner.check("RedactAndCapError (512-byte cap, multi-byte UTF-8 boundary safety)", test_redact_and_cap_error)
     runner.check("RedactSecrets 96 KB performance (< 1.0s)", test_redact_secrets_performance)
-    runner.check("Response parsing (ExtractContentPart, findContent bounds, errors, finish_reason, SSE)", test_response_parsing)
-    runner.check("SendTranslationRequest (HTTP 400/500/502, 1 MiB cap, UTF-8 BOM, direct URL validation)", test_send_translation_request)
+    runner.check("Response parsing (ExtractContentPart, findContent, M1 errors, finish_reason, H4 SSE)", test_response_parsing)
+    runner.check("SendTranslationRequest (HTTP 400/500/502, L2 empty body, 1 MiB cap, BOM, URL guard)", test_send_translation_request)
     runner.check("Translate SrcLang/DstLang UTF8 write-back (normal, cache, markup-only, DebugMode) & debug redaction/cap", test_translate_utf8_lang_writeback_and_debug_mode)
-    runner.check("Markup protection, cleanup, quality gate, and retry behavior", test_markup_cleanup_and_quality_gate)
+    runner.check("Markup cleanup, M3 pair/hallucination checks, M4 fences/safeguard, quality gate & retry", test_markup_cleanup_and_quality_gate)
+    runner.check("Round 5 M2 markup protection (<cough>, WebVTT <v>, ASS \\N/\\n/\\h, Windows path)", test_round5_markup_and_ass_escapes)
+    runner.check("Round 5 H5 URL-encoding, H6 unclosed/mismatched thinking, H3/M6 prompt & retry guards", test_round5_url_encoding_thinking_and_retry_guards)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
     raw_bytes = AS_PATH.read_bytes()
     source_text = raw_bytes.decode("utf-8-sig")
 

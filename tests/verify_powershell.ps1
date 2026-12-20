@@ -221,12 +221,19 @@ function Get-Sha256 {
 
 function Assert-ZipExactEntries {
 	param(
-		[string]$ZipPath
+		[string]$ZipPath,
+		[string]$SourceRoot = ""
 	)
 
+	if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+		$SourceRoot = $script:RepoRoot
+	}
+
 	Assert-True (Test-Path -LiteralPath $ZipPath -PathType Leaf) "Expected ZIP archive to exist: $ZipPath"
-	$archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+	$sha256 = [System.Security.Cryptography.SHA256]::Create()
+	$archive = $null
 	try {
+		$archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
 		$actualNames = [string[]]@($archive.Entries | ForEach-Object { $_.FullName })
 		Assert-Equal $script:ExpectedZipEntries.Length $actualNames.Length "ZIP entry count mismatch in $ZipPath"
 		[System.Array]::Sort($actualNames, [System.StringComparer]::Ordinal)
@@ -235,9 +242,26 @@ function Assert-ZipExactEntries {
 				throw "ZIP entry mismatch at index ${i}: expected '$($script:ExpectedZipEntries[$i])', found '$($actualNames[$i])'"
 			}
 		}
+
+		foreach ($entry in $archive.Entries) {
+			$sourceFile = Join-Path -Path $SourceRoot -ChildPath $entry.FullName
+			Assert-True (Test-Path -LiteralPath $sourceFile -PathType Leaf) "Expected source file for ZIP entry not found: $sourceFile"
+			$expectedHash = Get-Sha256 -Path $sourceFile
+			$stream = $entry.Open()
+			try {
+				$entryHash = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace("-", "")
+			}
+			finally {
+				$stream.Dispose()
+			}
+			Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($entryHash, $expectedHash)) "ZIP entry SHA-256 mismatch for '$($entry.FullName)' in $ZipPath (expected: '$expectedHash', actual: '$entryHash')"
+		}
 	}
 	finally {
-		$archive.Dispose()
+		if ($null -ne $archive) {
+			$archive.Dispose()
+		}
+		$sha256.Dispose()
 	}
 }
 
@@ -607,6 +631,59 @@ try {
 		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when zipPath is a file symlink"
 		Assert-Equal $targetHash (Get-Sha256 -Path $realTarget) "Symlink target must remain untouched"
 		Assert-NoTempFilesInDir -DirectoryPath $symDir
+	}
+
+	Invoke-Test "Build: drive-relative dot path (<drive>:.\reldist) succeeds and produces valid 5-entry ZIP" {
+		$workDir = Join-Path -Path $buildBase -ChildPath "drive-relative-dot"
+		[System.IO.Directory]::CreateDirectory($workDir) | Out-Null
+		$driveRoot = [System.IO.Path]::GetPathRoot($workDir)
+		Assert-True ($driveRoot -match '^[A-Za-z]:\\') "Expected rooted drive path for workDir: $workDir"
+		$driveLetter = $driveRoot.Substring(0, 1)
+		$driveRelOut = "${driveLetter}:.\reldist"
+
+		$cmd = "Push-Location -LiteralPath '$($workDir.Replace("'", "''"))'; try { & '$($script:BuildScript.Replace("'", "''"))' -OutputDir '$driveRelOut' } finally { Pop-Location }"
+		$res = Invoke-PowerShellCommand -Command $cmd
+		Assert-Equal 0 $res.ExitCode "Expected exit 0 for drive-relative dot OutputDir '$driveRelOut'. Output: $($res.Combined)"
+
+		$resolvedOutDir = Join-Path -Path $workDir -ChildPath "reldist"
+		$zipPath = Join-Path -Path $resolvedOutDir -ChildPath "potplayer-lmstudio-translate.zip"
+		Assert-ZipExactEntries -ZipPath $zipPath
+		Assert-NoTempFilesInDir -DirectoryPath $resolvedOutDir
+	}
+
+	Invoke-Test "Build: expanded Windows reserved device names (CONIN$, CONOUT$, COM-superscript-1, NUL .dir) rejected" {
+		$caseDir = Join-Path -Path $buildBase -ChildPath "reserved-device-expanded"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$comSup1 = "COM" + [char]0x00B9
+		$badOutputs = @(
+			(Join-Path -Path $caseDir -ChildPath 'CONIN$'),
+			(Join-Path -Path $caseDir -ChildPath 'CONOUT$'),
+			(Join-Path -Path $caseDir -ChildPath $comSup1),
+			(Join-Path -Path $caseDir -ChildPath "NUL .dir")
+		)
+		foreach ($bad in $badOutputs) {
+			$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $bad)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for reserved OutputDir '$bad'"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -match "Windows reserved device name") "Expected reserved device name rejection for '$bad'. Output: $($res.Combined)"
+		}
+		Assert-Equal 0 ([System.IO.Directory]::GetFileSystemEntries($caseDir).Length) "Nothing must be created under '$caseDir' when reserved device names are rejected"
+	}
+
+	Invoke-Test "Build: deep file ancestor (blocker.txt\nested\out) rejected" {
+		$caseDir = Join-Path -Path $buildBase -ChildPath "deep-file-ancestor"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$blocker = Join-Path -Path $caseDir -ChildPath "blocker.txt"
+		[System.IO.File]::WriteAllText($blocker, "file ancestor blocker")
+		$blockerHash = Get-Sha256 -Path $blocker
+		$badOut = Join-Path -Path $blocker -ChildPath "nested\out"
+
+		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $badOut)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for deep file ancestor OutputDir '$badOut'"
+		$unwrapped = $res.Combined -replace '\r?\n', ''
+		Assert-True ($unwrapped -match "ancestor points to an existing file") "Expected file ancestor rejection message. Output: $($res.Combined)"
+		Assert-True (Test-Path -LiteralPath $blocker -PathType Leaf) "Blocker file must remain intact"
+		Assert-Equal $blockerHash (Get-Sha256 -Path $blocker) "Blocker file hash must remain unchanged"
 	}
 
 	# -------------------------------------------------------------------------
@@ -1073,6 +1150,227 @@ Write-Output `$expanded
 		}
 		$afterText = [System.IO.File]::ReadAllText($source)
 		Assert-True (-not $afterText.Contains("ERROR")) "SourcePath must not be overwritten with an ERROR log"
+	}
+
+	Invoke-Test "Install: asymmetric LogPath collision bypasses (extended SourcePath, trailing-dot DestinationPath) keep target bytes unchanged" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "asymmetric-log-collision"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+
+		$src = Join-Path -Path $caseDir -ChildPath "src.as"
+		$dstMissing = Join-Path -Path $caseDir -ChildPath "dst-missing.as"
+		[System.IO.File]::WriteAllText($src, "// asymmetric source bytes - must remain untouched`r`nstring GetVersion() { return `"1`"; }`r`n")
+		$srcBytesBefore = [System.IO.File]::ReadAllBytes($src)
+		$srcHashBefore = Get-Sha256 -Path $src
+
+		$r1 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", ("\\?\" + $src), "-DestinationPath", $dstMissing, "-LogPath", $src)
+		Assert-True ($r1.ExitCode -ne 0) "Expected non-zero exit for extended SourcePath colliding with LogPath"
+		Assert-True (-not (Test-Path -LiteralPath $dstMissing -PathType Leaf)) "Destination must not be created on extended SourcePath collision"
+		$srcBytesAfter = [System.IO.File]::ReadAllBytes($src)
+		Assert-Equal $srcHashBefore (Get-Sha256 -Path $src) "SourcePath SHA-256 must remain unchanged on extended-prefix collision"
+		Assert-Equal $srcBytesBefore.Length $srcBytesAfter.Length "SourcePath byte length must remain unchanged on extended-prefix collision"
+		for ($i = 0; $i -lt $srcBytesBefore.Length; $i++) {
+			if ($srcBytesBefore[$i] -ne $srcBytesAfter[$i]) {
+				throw "SourcePath byte mismatch at offset $i on extended-prefix collision"
+			}
+		}
+		Assert-True (-not ([System.IO.File]::ReadAllText($src)).Contains("ERROR")) "SourcePath must not be overwritten with ERROR log"
+
+		$dstExisting = Join-Path -Path $caseDir -ChildPath "dst-existing.as"
+		[System.IO.File]::WriteAllText($dstExisting, "// asymmetric existing dest bytes - must remain untouched`r`nstring GetVersion() { return `"2`"; }`r`n")
+		$dstBytesBefore = [System.IO.File]::ReadAllBytes($dstExisting)
+		$dstHashBefore = Get-Sha256 -Path $dstExisting
+
+		$r2 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", ($dstExisting + "."), "-LogPath", $dstExisting)
+		Assert-True ($r2.ExitCode -ne 0) "Expected non-zero exit for trailing-dot DestinationPath colliding with LogPath"
+		$dstBytesAfter = [System.IO.File]::ReadAllBytes($dstExisting)
+		Assert-Equal $dstHashBefore (Get-Sha256 -Path $dstExisting) "Existing DestinationPath SHA-256 must remain unchanged on trailing-dot collision"
+		Assert-Equal $dstBytesBefore.Length $dstBytesAfter.Length "Existing DestinationPath byte length must remain unchanged on trailing-dot collision"
+		for ($i = 0; $i -lt $dstBytesBefore.Length; $i++) {
+			if ($dstBytesBefore[$i] -ne $dstBytesAfter[$i]) {
+				throw "Existing DestinationPath byte mismatch at offset $i on trailing-dot collision"
+			}
+		}
+		Assert-True (-not ([System.IO.File]::ReadAllText($dstExisting)).Contains("ERROR")) "Existing DestinationPath must not be overwritten with ERROR log"
+		Assert-Equal $srcHashBefore (Get-Sha256 -Path $src) "SourcePath must remain unchanged on trailing-dot collision"
+
+		$srcPsPath = (Get-Item -LiteralPath $src).PSPath
+		$r3 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $srcPsPath, "-DestinationPath", $dstMissing, "-LogPath", $src)
+		Assert-True ($r3.ExitCode -ne 0) "Expected non-zero exit for provider-qualified .PSPath SourcePath colliding with LogPath"
+		Assert-True (-not (Test-Path -LiteralPath $dstMissing -PathType Leaf)) "Destination must not be created on .PSPath SourcePath collision"
+		Assert-Equal $srcHashBefore (Get-Sha256 -Path $src) "SourcePath SHA-256 must remain unchanged on .PSPath SourcePath collision"
+		Assert-True (-not ([System.IO.File]::ReadAllText($src)).Contains("ERROR")) "SourcePath must not be overwritten with ERROR log on .PSPath collision"
+
+		$r4 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $src, "-DestinationPath", ("FileSystem::" + $dstExisting), "-LogPath", $dstExisting)
+		Assert-True ($r4.ExitCode -ne 0) "Expected non-zero exit for FileSystem:: DestinationPath colliding with LogPath"
+		Assert-Equal $dstHashBefore (Get-Sha256 -Path $dstExisting) "Existing DestinationPath SHA-256 must remain unchanged on FileSystem:: collision"
+		Assert-True (-not ([System.IO.File]::ReadAllText($dstExisting)).Contains("ERROR")) "Existing DestinationPath must not be overwritten with ERROR log on FileSystem:: collision"
+
+		$r5 = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", ("FileSystem::\\?\" + $src), "-DestinationPath", $dstMissing, "-LogPath", $src)
+		Assert-True ($r5.ExitCode -ne 0) "Expected non-zero exit for FileSystem::\\?\ SourcePath colliding with LogPath"
+		Assert-Equal $srcHashBefore (Get-Sha256 -Path $src) "SourcePath SHA-256 must remain unchanged on FileSystem::\\?\ collision"
+		Assert-True (-not ([System.IO.File]::ReadAllText($src)).Contains("ERROR")) "SourcePath must not be overwritten with ERROR log on FileSystem::\\?\ collision"
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: Hidden SourcePath rejected and ReadOnly SourcePath succeeds with non-ReadOnly destination" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "source-attrs"
+		$hiddenDestDir = Join-Path -Path $caseDir -ChildPath "hidden-dest"
+		$roDestDir = Join-Path -Path $caseDir -ChildPath "ro-dest"
+		[System.IO.Directory]::CreateDirectory($hiddenDestDir) | Out-Null
+		[System.IO.Directory]::CreateDirectory($roDestDir) | Out-Null
+
+		$hiddenSrc = Join-Path -Path $caseDir -ChildPath "hidden-source.as"
+		Copy-Item -LiteralPath $sampleSource -Destination $hiddenSrc
+		[System.IO.File]::SetAttributes($hiddenSrc, [System.IO.FileAttributes]::Hidden)
+		$hiddenDest = Join-Path -Path $hiddenDestDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$hiddenLog = Join-Path -Path $caseDir -ChildPath "hidden.log"
+
+		$rHidden = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $hiddenSrc, "-DestinationPath", $hiddenDest, "-LogPath", $hiddenLog)
+		Assert-True ($rHidden.ExitCode -ne 0) "Expected non-zero exit for Hidden SourcePath"
+		$unwrappedHidden = $rHidden.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedHidden -match "Refusing to read Hidden or System source file") "Expected Hidden source rejection message. Output: $($rHidden.Combined)"
+		Assert-True (-not (Test-Path -LiteralPath $hiddenDest -PathType Leaf)) "Destination must not be created when SourcePath is Hidden"
+		Assert-NoTempFilesInDir -DirectoryPath $hiddenDestDir
+
+		$roSrc = Join-Path -Path $caseDir -ChildPath "readonly-source.as"
+		Copy-Item -LiteralPath $sampleSource -Destination $roSrc
+		[System.IO.File]::SetAttributes($roSrc, [System.IO.FileAttributes]::ReadOnly)
+		$roSrcHash = Get-Sha256 -Path $roSrc
+		$roDest = Join-Path -Path $roDestDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$roLog = Join-Path -Path $caseDir -ChildPath "readonly.log"
+
+		$rRo = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $roSrc, "-DestinationPath", $roDest, "-LogPath", $roLog)
+		Assert-Equal 0 $rRo.ExitCode "Expected exit 0 for ReadOnly SourcePath. Output: $($rRo.Combined)"
+		Assert-True (Test-Path -LiteralPath $roDest -PathType Leaf) "Destination must be installed from ReadOnly SourcePath"
+		Assert-Equal $roSrcHash (Get-Sha256 -Path $roDest) "Installed destination SHA-256 must match ReadOnly SourcePath"
+		$roDestAttrs = [System.IO.File]::GetAttributes($roDest)
+		Assert-Equal 0 ($roDestAttrs -band [System.IO.FileAttributes]::ReadOnly) "Installed destination must NOT remain ReadOnly"
+		Assert-NoTempFilesInDir -DirectoryPath $roDestDir
+	}
+
+	Invoke-Test "Install: sandboxed post-install hash-mismatch triggers clean rollback (upgrade and fresh-install branches)" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "rollback-sim"
+		$upgradeDestDir = Join-Path -Path $caseDir -ChildPath "upgrade-dest"
+		$freshDestDir = Join-Path -Path $caseDir -ChildPath "fresh-dest"
+		[System.IO.Directory]::CreateDirectory($upgradeDestDir) | Out-Null
+		[System.IO.Directory]::CreateDirectory($freshDestDir) | Out-Null
+
+		$sandboxScript = Join-Path -Path $caseDir -ChildPath "install_lmstudio_translator.sandbox.ps1"
+		$scriptText = [System.IO.File]::ReadAllText($script:InstallScript)
+		$needle = '$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash'
+		$occurrences = ([regex]::Matches($scriptText, [regex]::Escape($needle))).Count
+		Assert-Equal 2 $occurrences "Expected exactly 2 post-install hash checks in install_lmstudio_translator.ps1"
+		$injectedText = $scriptText.Replace($needle, '$installedHash = ("0" * 64)')
+		[System.IO.File]::WriteAllText($sandboxScript, $injectedText, (New-Object System.Text.UTF8Encoding($false)))
+
+		# Upgrade branch (starting from a ReadOnly SourcePath over an existing .as)
+		$roSrc = Join-Path -Path $caseDir -ChildPath "readonly-upgrade-source.as"
+		Copy-Item -LiteralPath $sampleSource -Destination $roSrc
+		[System.IO.File]::SetAttributes($roSrc, [System.IO.FileAttributes]::ReadOnly)
+
+		$upgradeDest = Join-Path -Path $upgradeDestDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$upgradeLog = Join-Path -Path $caseDir -ChildPath "upgrade-rollback.log"
+		[System.IO.File]::WriteAllText($upgradeDest, "// previous good plugin before simulated post-install corruption`r`n")
+		$origBytes = [System.IO.File]::ReadAllBytes($upgradeDest)
+		$origHash = Get-Sha256 -Path $upgradeDest
+
+		$rUpgrade = Invoke-ScriptFile -ScriptPath $sandboxScript -ScriptArgs @("-SourcePath", $roSrc, "-DestinationPath", $upgradeDest, "-LogPath", $upgradeLog)
+		Assert-True ($rUpgrade.ExitCode -ne 0) "Expected non-zero exit on simulated upgrade post-install hash mismatch"
+		$unwrappedUpgrade = $rUpgrade.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedUpgrade -match "Post-install SHA-256 verification failed") "Expected post-install hash mismatch error on upgrade. Output: $($rUpgrade.Combined)"
+		Assert-True ($unwrappedUpgrade -match "previous state was restored") "Expected upgrade rollback confirmation message. Output: $($rUpgrade.Combined)"
+		Assert-True (Test-Path -LiteralPath $upgradeDest -PathType Leaf) "Restored destination file must exist after upgrade rollback"
+		Assert-Equal $origHash (Get-Sha256 -Path $upgradeDest) "Upgrade rollback must restore original destination SHA-256"
+		$restoredBytes = [System.IO.File]::ReadAllBytes($upgradeDest)
+		Assert-Equal $origBytes.Length $restoredBytes.Length "Upgrade rollback must restore original destination byte length"
+		$upgradeBackups = @(Get-ChildItem -LiteralPath $upgradeDestDir -Force | Where-Object { $_.Name -like "*.bak-codex-*" })
+		Assert-Equal 1 $upgradeBackups.Count "Expected backup file to remain after upgrade rollback"
+		Assert-Equal $origHash (Get-Sha256 -Path $upgradeBackups[0].FullName) "Backup SHA-256 must match original destination"
+		Assert-True (Test-Path -LiteralPath $upgradeLog -PathType Leaf) "Expected ERROR log for failed upgrade"
+		$upgradeLogLines = @(Get-Content -LiteralPath $upgradeLog)
+		Assert-Equal "ERROR" $upgradeLogLines[0] "First line of upgrade rollback log must be ERROR"
+		Assert-NoTempFilesInDir -DirectoryPath $upgradeDestDir
+
+		# Fresh-install branch
+		$freshDest = Join-Path -Path $freshDestDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$freshLog = Join-Path -Path $caseDir -ChildPath "fresh-rollback.log"
+
+		$rFresh = Invoke-ScriptFile -ScriptPath $sandboxScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $freshDest, "-LogPath", $freshLog)
+		Assert-True ($rFresh.ExitCode -ne 0) "Expected non-zero exit on simulated fresh-install post-install hash mismatch"
+		$unwrappedFresh = $rFresh.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedFresh -match "Post-install SHA-256 verification failed") "Expected post-install hash mismatch error on fresh install. Output: $($rFresh.Combined)"
+		Assert-True ($unwrappedFresh -match "unverified destination file was removed") "Expected fresh-install rollback removal message. Output: $($rFresh.Combined)"
+		Assert-True (-not (Test-Path -LiteralPath $freshDest)) "Fresh-install rollback must remove unverified destination file"
+		Assert-True (Test-Path -LiteralPath $freshLog -PathType Leaf) "Expected ERROR log for failed fresh install"
+		$freshLogLines = @(Get-Content -LiteralPath $freshLog)
+		Assert-Equal "ERROR" $freshLogLines[0] "First line of fresh-install rollback log must be ERROR"
+		Assert-NoTempFilesInDir -DirectoryPath $freshDestDir
+	}
+
+	Invoke-Test "Install: expanded Windows reserved device names (CONIN$, CONOUT$, COM-superscript-1, NUL .as) rejected" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "reserved-device-expanded"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$goodLog = Join-Path -Path $caseDir -ChildPath "install.log"
+		$goodDest = Join-Path -Path $destDir -ChildPath "good.as"
+		$comSup1 = "COM" + [char]0x00B9
+
+		$badDests = @(
+			(Join-Path -Path $destDir -ChildPath 'CONIN$'),
+			(Join-Path -Path $destDir -ChildPath 'CONIN$.as'),
+			(Join-Path -Path $destDir -ChildPath 'CONOUT$'),
+			(Join-Path -Path $destDir -ChildPath 'CONOUT$.as'),
+			(Join-Path -Path $destDir -ChildPath ($comSup1 + ".as")),
+			(Join-Path -Path $destDir -ChildPath "NUL .as")
+		)
+		foreach ($bd in $badDests) {
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $bd, "-LogPath", $goodLog)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for reserved DestinationPath '$bd'"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -match "Windows reserved device name") "Expected reserved device name rejection for DestinationPath '$bd'. Output: $($res.Combined)"
+		}
+
+		$badLogs = @(
+			(Join-Path -Path $caseDir -ChildPath 'CONIN$'),
+			(Join-Path -Path $caseDir -ChildPath 'CONOUT$'),
+			(Join-Path -Path $caseDir -ChildPath ($comSup1 + ".log")),
+			(Join-Path -Path $caseDir -ChildPath "NUL .log")
+		)
+		foreach ($bl in $badLogs) {
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $bl)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for reserved LogPath '$bl'"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -match "Windows reserved device name") "Expected reserved device name rejection for LogPath '$bl'. Output: $($res.Combined)"
+		}
+		Assert-True (-not (Test-Path -LiteralPath $goodDest -PathType Leaf)) "Destination must not be created when reserved LogPath is rejected"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+	}
+
+	Invoke-Test "Install: deep file ancestor (blocker.txt\nested\install.log and blocker.txt\nested\sub.as) rejected before install" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "deep-file-ancestor"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$blocker = Join-Path -Path $caseDir -ChildPath "blocker.txt"
+		[System.IO.File]::WriteAllText($blocker, "file ancestor blocker")
+		$blockerHash = Get-Sha256 -Path $blocker
+
+		$goodDest = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$badLog = Join-Path -Path $blocker -ChildPath "nested\install.log"
+		$rLog = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $goodDest, "-LogPath", $badLog)
+		Assert-True ($rLog.ExitCode -ne 0) "Expected non-zero exit for deep file ancestor LogPath '$badLog'"
+		$unwrappedLog = $rLog.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedLog -match "Log path ancestor points to an existing file") "Expected Log path file ancestor rejection. Output: $($rLog.Combined)"
+		Assert-True (-not (Test-Path -LiteralPath $goodDest -PathType Leaf)) "Destination must NOT be installed when LogPath has a file ancestor"
+		Assert-Equal $blockerHash (Get-Sha256 -Path $blocker) "Blocker file must remain untouched after LogPath rejection"
+
+		$badDest = Join-Path -Path $blocker -ChildPath "nested\sub.as"
+		$goodLog = Join-Path -Path $caseDir -ChildPath "good.log"
+		$rDest = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $badDest, "-LogPath", $goodLog)
+		Assert-True ($rDest.ExitCode -ne 0) "Expected non-zero exit for deep file ancestor DestinationPath '$badDest'"
+		$unwrappedDest = $rDest.Combined -replace '\r?\n', ''
+		Assert-True ($unwrappedDest -match "Destination path ancestor points to an existing file") "Expected Destination path file ancestor rejection. Output: $($rDest.Combined)"
+		Assert-Equal $blockerHash (Get-Sha256 -Path $blocker) "Blocker file must remain untouched after DestinationPath rejection"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
 	}
 
 	Invoke-Test "Global: no stray temp files anywhere in sandbox and repo artifacts untouched" {

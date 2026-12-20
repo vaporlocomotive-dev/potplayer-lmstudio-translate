@@ -75,8 +75,11 @@ function Assert-SafePathSyntax {
 		if ([string]::IsNullOrEmpty($segment)) {
 			continue
 		}
-		if ($i -eq 0 -and $segment -match '^[A-Za-z]:$') {
-			continue
+		if ($i -eq 0 -and $segment -match '^[A-Za-z]:(.*)$') {
+			$segment = $Matches[1]
+			if ([string]::IsNullOrEmpty($segment)) {
+				continue
+			}
 		}
 		if ($segment -eq "." -or $segment -eq "..") {
 			continue
@@ -84,7 +87,7 @@ function Assert-SafePathSyntax {
 		if ($segment.EndsWith(".") -or $segment.EndsWith(" ")) {
 			throw "$Name contains a path segment ending with a dot or space: $OriginalPath"
 		}
-		if ($segment -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$') {
+		if ($segment -match '^(CON|PRN|AUX|NUL|COM[1-9\u00B9\u00B2\u00B3]|LPT[1-9\u00B9\u00B2\u00B3]|CONIN\$|CONOUT\$)([ ]*\..*)?$') {
 			throw "$Name contains a Windows reserved device name: $OriginalPath"
 		}
 	}
@@ -151,6 +154,26 @@ function Assert-NoReparsePoint {
 	}
 }
 
+function Assert-NoFileAncestor {
+	param(
+		[string]$Path,
+		[string]$Name
+	)
+
+	$cur = [System.IO.Path]::GetDirectoryName((Remove-TrailingDirectorySeparators -Path $Path))
+	while (-not [string]::IsNullOrWhiteSpace($cur)) {
+		if (Test-Path -LiteralPath $cur -PathType Leaf) {
+			throw "$Name ancestor points to an existing file: $cur"
+		}
+
+		$parent = [System.IO.Path]::GetDirectoryName($cur)
+		if ([string]::IsNullOrWhiteSpace($parent) -or [System.StringComparer]::OrdinalIgnoreCase.Equals($parent, $cur)) {
+			break
+		}
+		$cur = $parent
+	}
+}
+
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
 	$OutputDir = Resolve-FileSystemPath -Path (Join-Path -Path $PSScriptRoot -ChildPath "dist") -Name "Output directory"
 }
@@ -164,6 +187,7 @@ if (Test-Path -LiteralPath $OutputDir -PathType Leaf) {
 	throw "Output directory path points to an existing file: $OutputDir"
 }
 
+Assert-NoFileAncestor -Path $OutputDir -Name "Output directory"
 Assert-NoReparsePoint -Path $OutputDir -Name "Output directory"
 
 $packageName = "potplayer-lmstudio-translate"
@@ -174,6 +198,13 @@ if (Test-Path -LiteralPath $zipPath -PathType Container) {
 }
 
 Assert-NoReparsePoint -Path $zipPath -Name "Release archive path"
+
+if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+	$existingZipAttrs = [System.IO.File]::GetAttributes($zipPath)
+	if ((($existingZipAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($existingZipAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+		throw "Refusing to overwrite Hidden or System release archive: $zipPath"
+	}
+}
 
 $files = @(
 	(Join-Path -Path $PSScriptRoot -ChildPath "SubtitleTranslate - LM Studio.as"),
@@ -243,6 +274,7 @@ try {
 		}
 		try {
 			[System.IO.File]::Replace($tempZipPath, $zipPath, [NullString]::Value)
+			$tempZipPath = ""
 		}
 		catch {
 			if ($clearedReadOnly) {
@@ -253,18 +285,25 @@ try {
 	}
 	else {
 		[System.IO.File]::Move($tempZipPath, $zipPath)
+		$tempZipPath = ""
 	}
 }
 finally {
 	if ($null -ne $archive) {
-		$archive.Dispose()
+		try {
+			$archive.Dispose()
+		}
+		catch {}
 	}
 	if ($null -ne $verifyArchive) {
-		$verifyArchive.Dispose()
+		try {
+			$verifyArchive.Dispose()
+		}
+		catch {}
 	}
 	if (-not [string]::IsNullOrWhiteSpace($tempZipPath) -and (Test-Path -LiteralPath $tempZipPath -PathType Leaf)) {
 		Remove-Item -LiteralPath $tempZipPath -Force -ErrorAction SilentlyContinue
 	}
 }
 
-Get-Item -LiteralPath $zipPath | Select-Object FullName, Length, LastWriteTime
+Get-Item -LiteralPath $zipPath -Force | Select-Object FullName, Length, LastWriteTime
