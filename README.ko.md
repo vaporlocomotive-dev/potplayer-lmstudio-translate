@@ -9,9 +9,9 @@ LM Studio의 OpenAI 호환 로컬 서버를 사용하는 PotPlayer 자막 번역
 - 로컬 LM Studio 서버의 `POST /v1/chat/completions`에 `"stream": false`로 요청하며, 서버가 스트리밍 응답을 반환하더라도 WHATWG SSE(`data: ...` / `[DONE]`) 폴백 파싱(다중 줄 `data:`, `event: error` 거부, 델타·요약 중복 제거)을 지원
 - `http://localhost:1234`, `/v1`, `/v1/chat/completions` 형태의 URL 자동 정규화(URL 칸을 비우면 `DefaultBaseUrl` 사용)
 - 자막 원문을 URL 인코딩하지 않고 JSON escape만 안전하게 적용
-- 허용 목록 기반 자막 HTML/WebVTT 태그, ASS/SSA 제어코드, ASS `\N`·`\n`·`\h` 이스케이프를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호하며, 독립된 마크업 구간의 자연스러운 대상 언어 어순 재배치·열기/닫기 쌍 검증·일반 `__POT_TAG_*__` 환각 토큰 감지를 지원
-- `<br>` 태그의 줄바꿈 정규화, 올바르게 짝이 맞는 `<think>` / `<thought>` 추론 블록만 제거(닫히지 않았거나 불일치하는 태그 거부), 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`) 필터링, 영문 콜론 보호 장치가 포함된 고정점(fixed-point) 래퍼 정리, 마크업만 남거나 복구 불가능한 출력 거부(표시 및 캐시 제외)
-- `finish_reason`(`error`, `content_filter`, `length`) 처리 및 일반 퍼센트와 URL을 보존하는 휴리스틱 기반 URL 인코딩 흔적(`%20`, `%0A`, `%2C`, `%3F`, `%5C` 등) 후처리
+- 허용 목록 기반 자막 HTML/WebVTT 태그, ASS/SSA 제어코드, ASS `\N`·`\n`·`\h` 이스케이프를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호하며, 독립된 마크업 구간의 자연스러운 대상 언어 어순 재배치·열기/닫기 쌍 검증·일반 `__POT_TAG_*__` 환각 토큰 감지를 지원합니다. 자막에 보호해야 할 마크업 조각이 `128`개를 초과하면(`>128`) 일부만 보호한 채 전송하지 않고 HTTP 요청 전에 안전하게 번역을 중단합니다.
+- `<br>` 태그의 줄바꿈 정규화, 중첩 깊이까지 처리하는 `<think>` / `<thought>` 추론 블록 제거(주변 가시 텍스트는 보존하되 닫히지 않았거나 불일치하는 태그는 계속 거부), 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`) 필터링, 영문 콜론 보호 장치가 포함된 고정점(fixed-point) 래퍼 정리, 마크업만 남거나 복구 불가능한 출력 거부(표시 및 캐시 제외)
+- `finish_reason`(`error`, `content_filter`, `length`) 처리 및 접두 퍼센트(prefix-percent)·타이포그래피 문장부호 오탐을 걸러내는 개선된 URL 인코딩 감지(`%20`, `%10-%20`, 따옴표/대시로 감싼 퍼센트 같은 일반 표현은 보존하면서 연결되거나 복합적으로 나타난 URL 인코딩 출력은 계속 감지) 기반 URL 인코딩 흔적(`%20`, `%0A`, `%2C`, `%3F`, `%5C` 등) 후처리
 - 특정 언어에 종속되지 않는 프롬프트로 다양한 원본/대상 언어 지원
 - 선택적 모델명과 Bearer API key(`key=`, `apiKey=`, `api_key=`) 지원
 - 설명문·Markdown·URL 인코딩 토큰·손상된 보호 토큰 감지 시 선택적 자동 재시도
@@ -130,7 +130,7 @@ int MaxCacheItems = 256;
 - API key와 HTTP 헤더는 RFC 9110 US-ASCII 허용 목록을 적용합니다(앞뒤 공백 제거 후 `api_key <= 4096`자, 헤더 `<= 8192`자). 내부 공백이나 제어 문자가 포함된 키는 거부됩니다.
 - 숫자 샘플링 설정은 JSON 직렬화 전에 엄격하게 검증됩니다(`RequestTemperature` `0.0`–`2.0`, `RequestMaxTokens` `1`–`1000000`, `RequestTopP` `(0.0, 1.0]`이며 `0` / `0.0`은 `0.9`로 대체, `RequestFrequencyPenalty`·`RequestPresencePenalty` `-2.0`–`2.0`). 빈 문자열(`""`)로 설정하면 해당 필드를 JSON 요청에서 생략하며, 비어 있지 않은 잘못된 값은 안전한 기본값으로 대체됩니다(`RequestTemperature`, `RequestTopP` 같은 비음수 설정은 `-`로 시작하면 기본값으로 대체). 부호가 있는 페널티 설정은 `-0` / `-0.0`을 `0`으로 정규화합니다.
 - 요청 본문에는 `"stream": false`가 포함되며, 서버가 여전히 SSE(`data: ...` / `[DONE]`) 형식으로 응답해도 WHATWG SSE 폴백 파싱(다중 줄 `data:` 이벤트 지원, `event: error` 스트림 거부, 스트리밍 델타와 최종 요약 페이로드 중복 제거)을 수행합니다. `finish_reason`이 `error`, `content_filter`, `length`인 응답은 명시적으로 처리하여 잘리거나 차단된 출력이 정상 번역으로 통과하지 않도록 합니다.
-- `ProtectSubtitleMarkup`은 허용 목록 기반 자막 HTML/WebVTT 태그(`<i>`, `</font>` 등), ASS/SSA 제어코드(`{\an8}` 등), ASS `\N`·`\n`·`\h` 이스케이프를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호하고, 열기/닫기 쌍 검증과 일반 `__POT_TAG_*__` 환각 토큰 감지를 유지한 채 독립 마크업 구간의 자연스러운 대상 언어 어순 재배치를 허용합니다. 또한 `<br>` 태그를 줄바꿈으로 정규화하고, 올바르게 짝이 맞는 `<think>` / `<thought>` 블록만 제거(닫히지 않았거나 불일치하는 태그 거부)하며, 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`)를 걸러내고, 영문 콜론 보호 장치가 적용된 고정점(fixed-point) 래퍼 정리와 일반 퍼센트·URL을 보존하는 URL 인코딩 휴리스틱을 적용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다.
+- `ProtectSubtitleMarkup`은 허용 목록 기반 자막 HTML/WebVTT 태그(`<i>`, `</font>` 등), ASS/SSA 제어코드(`{\an8}` 등), ASS `\N`·`\n`·`\h` 이스케이프를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호합니다. 자막에 보호해야 할 마크업 조각이 `128`개를 초과하면(`>128`) 일부만 보호한 채 전송하지 않고 HTTP 요청 전에 안전하게 번역을 중단합니다. 열기/닫기 쌍 검증과 일반 `__POT_TAG_*__` 환각 토큰 감지를 유지한 채 독립 마크업 구간의 자연스러운 대상 언어 어순 재배치를 허용하며, `<br>` 태그를 줄바꿈으로 정규화하고, 중첩 깊이까지 처리하는 `<think>` / `<thought>` 블록 제거(주변 가시 텍스트는 보존하되 닫히지 않았거나 불일치하는 태그는 계속 거부)를 수행하며, 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`)를 걸러내고, 영문 콜론 보호 장치가 적용된 고정점(fixed-point) 래퍼 정리와 접두 퍼센트(prefix-percent)·타이포그래피 문장부호 오탐을 걸러내는 URL 인코딩 휴리스틱(`%20`, `%10-%20`, 따옴표/대시로 감싼 퍼센트 같은 일반 표현은 보존하면서 연결되거나 복합적으로 나타난 URL 인코딩 출력은 계속 감지)을 적용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다.
 - `EnableQualityRetry`는 `%20`, 설명문, Markdown, 보호 토큰 누락/손상 같은 이상 출력이 감지될 때 다시 요청합니다(`MaxQualityRetries`는 `0`–`5` 범위로 제한).
 - `EnableSubtitleCache`는 같은 URL·모델·원본/대상 언어에서 반복되는 자막에 대해 로그아웃 또는 확장 언로드 전까지 이전 번역을 재사용합니다(`MaxCacheItems`는 `0`–`4096` 범위로 제한되며 `<= 0`이면 캐시를 끕니다). 확장 언로드 시 `OnFinalize()`가 메모리 내 자격 증명과 캐시를 비웁니다.
 - `DebugMode`는 문제를 찾을 때만 켜세요. 실패 메시지가 자막으로 보일 수 있으며(최대 `512` UTF-8 바이트), 활성 API 키·접두사 토큰(`sk-lm-`, `sk-or-`, `sk-proj-`, `sk-ant-`, `sk-svcacct-`, `gsk_`, `hf_`, `xai-`, `ghp_`, `gho_`, `github_pat_` 및 접미사가 16자 이상인 일반 `sk-` 토큰)·`Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` 전체 값·`Bearer` 인증 정보(`Bearer token="..."` 순서 처리 포함)·URL 사용자 정보(`user:pa;ss@`, 사용자 정보 내 `'`, 이스케이프된 `:\/\/` 포함)·따옴표로 감싼 `=` 키-값 인증 정보·JSON 이스케이프 따옴표/`api_key` 필드는 `[REDACTED]`로 가립니다.
@@ -191,7 +191,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/verify_powershell.ps1
 
 ### 자막 태그가 변경되거나 사라짐
 
-`ProtectSubtitleMarkup = true`를 유지하세요. 모델에 보내기 전에 HTML 태그와 ASS/SSA 제어코드를 최대 128개의 임시 토큰으로 보호하고, 독립된 마크업 구간의 어순 재배치를 허용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다.
+`ProtectSubtitleMarkup = true`를 유지하세요. 모델에 보내기 전에 HTML 태그와 ASS/SSA 제어코드를 최대 128개의 임시 토큰으로 보호하고, 독립된 마크업 구간의 어순 재배치를 허용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다. 보호해야 할 마크업 조각이 `128`개를 초과하는 자막은 일부만 보호한 채 전송하지 않고 HTTP 요청 전에 안전하게 번역을 중단합니다.
 
 ### 번역이 너무 느림
 

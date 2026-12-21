@@ -820,8 +820,17 @@ class ASString:
             return -1
         return self._buf.find(needle._buf, pos)
 
-    def Trim(self) -> None:
-        self._buf[:] = self._buf.strip(_ASCII_WS)
+    def Trim(self, chars: "ASString | str | bytes" = b"") -> "ASString":
+        # Match real PotPlayer64.dll string.Trim() semantics: default "" strips ONLY ASCII space (0x20).
+        if isinstance(chars, ASString):
+            strip_bytes = bytes(chars._buf)
+        elif isinstance(chars, str):
+            strip_bytes = chars.encode("utf-8")
+        else:
+            strip_bytes = bytes(chars)
+        target = b" " if len(strip_bytes) == 0 else strip_bytes
+        self._buf[:] = self._buf.strip(target)
+        return ASString(self._buf)
 
     def replace(self, old: "ASString", new: "ASString") -> None:
         if len(old._buf) == 0:
@@ -976,6 +985,10 @@ class JsonValue:
     def asString(self) -> ASString:
         if isinstance(self._val, str):
             return ASString(self._val.encode("utf-8"))
+        if isinstance(self._val, bool):
+            return ASString(b"true" if self._val else b"false")
+        if isinstance(self._val, (int, float)):
+            return ASString(str(self._val).encode("ascii"))
         return ASString(b"")
 
     def asInt(self) -> int:
@@ -2615,9 +2628,16 @@ def run_static_checks(
         _, _, live_errs = _validate_api_calls(live_g, live_m)
         assert not live_errs, f"Live api.txt call violations: {'; '.join(live_errs[:8])}"
 
+    def check_no_bare_trim() -> None:
+        # Real PotPlayer64.dll string.Trim() with default "" only strips ' ' (0x20),
+        # NOT \t/\r/\n; enforce TrimWhitespace() instead.
+        m = re.search(r"\.Trim(?:Left|Right)?\s*\(\s*\)", source_text)
+        assert m is None, f"Bare .Trim() call found in .as source at offset {m.start()}: {m.group(0)!r}"
+
     runner.check("UTF-8 with BOM (EF BB BF) and valid UTF-8", check_bom_and_utf8)
     runner.check("Pure CRLF line endings (0 bare LF, 0 bare CR)", check_pure_crlf)
     runner.check("Zero forbidden APIs (.MakeLower, uint8, .resize, .removeLast)", check_forbidden_apis)
+    runner.check("Zero bare .Trim() calls (PotPlayer64.dll space-only default quirk)", check_no_bare_trim)
     runner.check("Lexer-aware balanced {}, (), []", check_balanced_delimiters)
     runner.check("Zero string indexing (s[i] on string variables)", check_no_string_indexing)
     runner.check("All required PotPlayer API callbacks and signatures", check_potplayer_callbacks)
@@ -3210,21 +3230,21 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
                 f"Expected hallucinated token detection for {bad_tok_text!r}"
             )
 
-        # StripReasoningTag + HasUnclosedThinkingTag + O(N) perf (Round 5 H6)
-        assert mod.call("StripReasoningTag", s("<THINK>hmm</THINK>안녕"), s("<think>"), s("</think>")).to_str() == "안녕"
-        assert mod.call("StripReasoningTag", s("a<think>x</think>b<think>y</think>c"), s("<think>"), s("</think>")).to_str() == "abc"
-        assert mod.call("StripReasoningTag", s("stray reasoning</think>실제 자막"), s("<think>"), s("</think>")).to_str() == "실제 자막"
-        assert mod.call("StripReasoningTag", s("<think>never closed"), s("<think>"), s("</think>")).to_str() == "<think>never closed"
+        # StripThinkingBlocks + HasUnclosedThinkingTag + O(N) perf (Round 5 H6 / Round 6 M2)
+        assert mod.call("StripThinkingBlocks", s("<THINK>hmm</THINK>안녕")).to_str() == "안녕"
+        assert mod.call("StripThinkingBlocks", s("a<think>x</think>b<think>y</think>c")).to_str() == "abc"
+        assert mod.call("StripThinkingBlocks", s("stray reasoning</think>실제 자막")).to_str() == "실제 자막"
+        assert mod.call("StripThinkingBlocks", s("<think>never closed")).to_str() == "<think>never closed"
         assert mod.call("HasUnclosedThinkingTag", s("부분 번역 <think>still thinking")) is True
         assert mod.call("HasUnclosedThinkingTag", s("Prefix<think>secret</thought>Answer")) is True
         assert mod.call("HasUnclosedThinkingTag", s("<think>done</think>안녕")) is False
 
         t0 = time.perf_counter()
         many_thinks = "<think></think>" * 5000 + "끝"
-        stripped_many = mod.call("StripReasoningTag", s(many_thinks), s("<think>"), s("</think>")).to_str()
+        stripped_many = mod.call("StripThinkingBlocks", s(many_thinks)).to_str()
         elapsed_think = time.perf_counter() - t0
         assert stripped_many == "끝"
-        assert elapsed_think < 0.5, f"StripReasoningTag(5000 pairs) took {elapsed_think:.3f}s"
+        assert elapsed_think < 0.5, f"StripThinkingBlocks(5000 pairs) took {elapsed_think:.3f}s"
 
         # StripMarkdownCodeFence (Round 5 M4)
         assert mod.call("StripMarkdownCodeFence", s("```\n안녕\n```"), s("Korean")).to_str() == "안녕"
@@ -3595,6 +3615,12 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert JsonValue(2147483648).isInt() is False
         assert JsonValue(2147483648).isInt64() is True
         assert JsonValue(2147483648).asInt64() == 2147483648
+        assert JsonValue("hi").asString().to_str() == "hi"
+        assert JsonValue(True).asString().to_str() == "true"
+        assert JsonValue(False).asString().to_str() == "false"
+        assert JsonValue(42).asString().to_str() == "42"
+        assert JsonValue(3.5).asString().to_str() == "3.5"
+        assert JsonValue(None).asString().to_str() == ""
         assert JsonValue(None)[s("missing")].isNull() is True
         assert JsonValue(None)[0].isNull() is True
         for bad_access in (
@@ -3621,35 +3647,41 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
 
         # M2: Non-HTML angle brackets remain unprotected
         for plain in ("<cough> Excuse me", "<Door slams> Who is there?", "Check if x<y and a>b"):
-            toks, parts = ASArray(), ASArray()
-            out = mod.call("ProtectMarkup", s(plain), toks, parts).to_str()
+            toks, parts, ov = ASArray(), ASArray(), Box(False)
+            out = mod.call("ProtectMarkup", s(plain), toks, parts, ov).to_str()
+            assert ov.v is False
             assert toks.size() == 0 and parts.size() == 0, f"Unexpected protection for {plain!r}: {parts.to_list()}"
             assert out == plain
 
         # M2: WebVTT <v O'Brien> / <v O'Malley> protected & restored cleanly
         vtt = "<v O'Brien>Hello</v> <v O'Malley>Hi</v>"
-        toks, parts = ASArray(), ASArray()
-        prot_vtt = mod.call("ProtectMarkup", s(vtt), toks, parts).to_str()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        prot_vtt = mod.call("ProtectMarkup", s(vtt), toks, parts, ov).to_str()
+        assert ov.v is False
         assert parts.to_list() == ["<v O'Brien>", "</v>", "<v O'Malley>", "</v>"]
         assert mod.call("RestoreMarkup", s(prot_vtt), toks, parts).to_str() == vtt
 
         # M2: ASS \N protected, Windows path C:\New\file unprotected, Warning:\N protected, \n/\h protected with {\an8}
-        toks, parts = ASArray(), ASArray()
-        prot_nl = mod.call("ProtectMarkup", s(r"Line one\NLine two"), toks, parts).to_str()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        prot_nl = mod.call("ProtectMarkup", s(r"Line one\NLine two"), toks, parts, ov).to_str()
+        assert ov.v is False
         assert parts.to_list() == [r"\N"]
         assert mod.call("RestoreMarkup", s(prot_nl), toks, parts).to_str() == r"Line one\NLine two"
 
-        toks, parts = ASArray(), ASArray()
-        prot_path = mod.call("ProtectMarkup", s(r"C:\New\file"), toks, parts).to_str()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        prot_path = mod.call("ProtectMarkup", s(r"C:\New\file"), toks, parts, ov).to_str()
+        assert ov.v is False
         assert parts.size() == 0 and prot_path == r"C:\New\file"
 
-        toks, parts = ASArray(), ASArray()
-        prot_warn = mod.call("ProtectMarkup", s(r"Warning:\N"), toks, parts).to_str()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        prot_warn = mod.call("ProtectMarkup", s(r"Warning:\N"), toks, parts, ov).to_str()
+        assert ov.v is False
         assert parts.to_list() == [r"\N"]
         assert mod.call("RestoreMarkup", s(prot_warn), toks, parts).to_str() == r"Warning:\N"
 
-        toks, parts = ASArray(), ASArray()
-        prot_ass = mod.call("ProtectMarkup", s(r"{\an8}Line\nwith\hspace"), toks, parts).to_str()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        prot_ass = mod.call("ProtectMarkup", s(r"{\an8}Line\nwith\hspace"), toks, parts, ov).to_str()
+        assert ov.v is False
         assert parts.to_list() == [r"{\an8}", r"\n", r"\h"]
         assert mod.call("RestoreMarkup", s(prot_ass), toks, parts).to_str() == r"{\an8}Line\nwith\hspace"
 
@@ -3725,6 +3757,277 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert out_keep_valid == "안녕 하세요", f"Valid attempt 1 must be preserved over invalid retry, got {out_keep_valid!r}"
         assert len(mod.host.requests) == 2
 
+    def test_round6_url_encoding_fp_and_tp() -> None:
+        fp_cases = [
+            ("<i>20%</i> discount -> <i>%20</i> indirim", "<i>20%</i> discount", "__POT_TAG_A__%20__POT_TAG_B__ indirim", "<i>%20</i> indirim"),
+            ("<i>20%</i> -> <i>%20</i>", "<i>20%</i>", "__POT_TAG_A__%20__POT_TAG_B__", "<i>%20</i>"),
+            ("It grew (20%). -> Büyüdü (%20).", "It grew (20%).", "Büyüdü (%20).", "Büyüdü (%20)."),
+            ('"20%" he said. -> "%20" dedi.', '"20%" he said.', '"%20" dedi.', '"%20" dedi.'),
+            ("10%-20% of this -> Bunun %10-%20'si", "10%-20% of this", "Bunun %10-%20'si", "Bunun %10-%20'si"),
+            ("20% or 21%? -> %20 mi, %21 mi?", "20% or 21%?", "%20 mi, %21 mi?", "%20 mi, %21 mi?"),
+            ("20% to 27% -> %20 ila %27", "20% to 27%", "%20 ila %27", "%20 ila %27"),
+            ("200% to 210% -> %200 ila %210", "200% to 210%", "%200 ila %210", "%200 ila %210"),
+            ("21%-27% -> %21-%27", "21%-27%", "%21-%27", "%21-%27"),
+            ("20%-20% -> %20-%20", "20%-20%", "%20-%20", "%20-%20"),
+            ("20%/20% -> %20/%20", "20%/20%", "%20/%20", "%20/%20"),
+            ("20%+20% -> %20+%20", "20%+20%", "%20+%20", "%20+%20"),
+            (
+                "<i>20%</i>-<i>20%</i> -> <i>%20</i>-<i>%20</i>",
+                "<i>20%</i>-<i>20%</i>",
+                "__POT_TAG_A__%20__POT_TAG_B__-__POT_TAG_C__%20__POT_TAG_D__",
+                "<i>%20</i>-<i>%20</i>",
+            ),
+            ("en-dash: 10%–20% of this -> Bunun %10–%20'si", "10%-20% of this", "Bunun %10–%20'si", "Bunun %10–%20'si"),
+            ('curly double quotes: “%20” dedi.', '"20%" he said.', "“%20” dedi.", "“%20” dedi."),
+            ('guillemets: «%20» dedi.', '"20%" he said.', "«%20» dedi.", "«%20» dedi."),
+            ("en-dash range: %20–%21", "20%–21%", "%20–%21", "%20–%21"),
+            # Additional typographic punctuation coverage (em-dash, curly single quotes, ±, NBSP)
+            ("em-dash: %10—%20", "10%—20%", "%10—%20", "%10—%20"),
+            ("curly single quotes: ‘%20’", "'20%'", "‘%20’", "‘%20’"),
+            ("plus-minus: ±%20", "±20%", "±%20", "±%20"),
+            ("NBSP: \\u00a0%20\\u00a0", " 20% ", "\u00a0%20\u00a0", "\u00a0%20\u00a0"),
+            # Spaced Turkish <i>%20</i> must stay False even after removing hasNoSpace gate
+            ("spaced <i>20%</i>", "Hello <i>20%</i> world", "Hello __POT_TAG_A__%20__POT_TAG_B__ world", "Hello <i>%20</i> world"),
+        ]
+        for label, orig, model_out, expected in fp_cases:
+            mod.reset()
+            assert mod.call("IsLikelyUrlEncodedOutput", s(model_out), s(orig)) is False, f"FP model_out: {label}"
+            if expected != model_out:
+                assert mod.call("IsLikelyUrlEncodedOutput", s(expected), s(orig)) is False, f"FP expected: {label}"
+            cleaned = mod.call("CleanTranslatedText", s(model_out), s("Turkish"), s(orig)).to_str()
+            assert cleaned == model_out, f"CleanTranslatedText altered FP ({label}): {cleaned!r} != {model_out!r}"
+
+            assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+            mod.set_val("EnableQualityRetry", True)
+            mod.set_val("MaxQualityRetries", 1)
+            mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": model_out}}]}))
+            mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "RETRY_WAS_CALLED"}}]}))
+            out_r6 = mod.call("Translate", s(orig), s("English"), s("Turkish")).to_str()
+            assert out_r6 == expected and len(mod.host.requests) == 1, (
+                f"Translate FP failed ({label}): out={out_r6!r}, expected={expected!r}, calls={len(mod.host.requests)}"
+            )
+
+        tp_cases = [
+            ("don%27t%20stop", "멈추지 마", "Korean", "English", "don%27t%20stop", "don't stop"),
+            ("Hello%2C%20world%21", "안녕, 세상!", "Korean", "English", "Hello%2C%20world%21", "Hello, world!"),
+            ("__POT_TAG_A__Hello%20world__POT_TAG_B__", "<i>안녕 세상</i>", "Korean", "English", "__POT_TAG_A__Hello%20world__POT_TAG_B__", "<i>Hello world</i>"),
+            ("<br%20/>", "Line1\nLine2", "Korean", "English", "Line1<br%20/>Line2", "Line1\nLine2"),
+            ("foo%20%2520bar", "foo %20bar", "Korean", "English", "foo%20%2520bar", "foo %20bar"),
+            ("안녕%20하세요", "Hello", "English", "Korean", "안녕%20하세요", "안녕 하세요"),
+            # 5 bridged %20 true positives
+            ("Wait.%20Stop.", "잠깐. 멈춰.", "Korean", "English", "Wait.%20Stop.", "Wait. Stop."),
+            ("Hello!%20World", "안녕! 세상", "Korean", "English", "Hello!%20World", "Hello! World"),
+            ("(Yes)%20No", "(네) 아니오", "Korean", "English", "(Yes)%20No", "(Yes) No"),
+            ("Hello,%20world", "안녕, 세상", "Korean", "English", "Hello,%20world", "Hello, world"),
+            (
+                "__POT_TAG_A__Hello__POT_TAG_B__%20world",
+                "<i>안녕</i> 세상",
+                "Korean",
+                "English",
+                "__POT_TAG_A__Hello__POT_TAG_B__%20world",
+                "<i>Hello</i> world",
+            ),
+            # Mixed-space & token-token bridged %20 TPs (Reviewer 2 High H1)
+            (
+                "__POT_TAG_A__Hello__POT_TAG_B__%20world again",
+                "<i>Hello</i> world again",
+                "English",
+                "English",
+                "__POT_TAG_A__Hello__POT_TAG_B__%20world again",
+                "<i>Hello</i> world again",
+            ),
+            (
+                "__POT_TAG_A__Hello__POT_TAG_B__%20__POT_TAG_C__world__POT_TAG_D__",
+                "<i>Hello</i> <b>world</b>",
+                "English",
+                "English",
+                "__POT_TAG_A__Hello__POT_TAG_B__%20__POT_TAG_C__world__POT_TAG_D__",
+                "<i>Hello</i> <b>world</b>",
+            ),
+            ("Wait.%20Stop now", "Wait. Stop now", "English", "English", "Wait.%20Stop now", "Wait. Stop now"),
+            ("Hello,%20world today", "Hello, world today", "English", "English", "Hello,%20world today", "Hello, world today"),
+        ]
+        for label, orig, src_lang, dst_lang, model_out, expected in tp_cases:
+            mod.reset()
+            assert mod.call("IsLikelyUrlEncodedOutput", s(model_out), s(orig)) is True, f"TP missed: {label}"
+            assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+            mod.set_val("EnableQualityRetry", False)
+            mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": model_out}}]}))
+            out_tp = mod.call("Translate", s(orig), s(src_lang), s(dst_lang)).to_str()
+            assert out_tp == expected, f"TP decode failed ({label}): got {out_tp!r}, expected {expected!r}"
+
+        mod.reset()
+        assert mod.call("IsLikelyUrlEncodedOutput", s("<br%20/>"), s("Line1\nLine2")) is True
+
+    def test_round6_markup_overflow_abort() -> None:
+        overflow_input = "<i>x</i>" * 65  # 130 tags > 128 ProtectionTokens
+
+        mod.reset()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        prot = mod.call("ProtectMarkup", s(overflow_input), toks, parts, ov).to_str()
+        assert ov.v is True, f"Expected protectionOverflow=True, got {ov.v!r}"
+        assert toks.size() == 128 and parts.size() == 128, f"Expected 128 tokens, got {toks.size()}/{parts.size()}"
+        assert "<i>" not in prot and "</i>" not in prot, f"Raw tail markup leaked into protected output: {prot!r}"
+
+        # DebugMode = False: returns "", sets last_error, 0 HTTP calls, not cached
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.set_val("DebugMode", False)
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "SHOULD_NOT_CALL"}}]}))
+        src_s, dst_s = s("English"), s("Korean")
+        out_silent = mod.call("Translate", s(overflow_input), src_s, dst_s).to_str()
+        assert out_silent == "", f"Expected '', got {out_silent!r}"
+        assert "too many markup" in mod.get("last_error").to_str()
+        assert len(mod.host.requests) == 0
+        assert mod.get("CacheKeys").size() == 0 and mod.get("CacheValues").size() == 0
+
+        # DebugMode = True: returns error with "too many markup", UTF8 langs, 0 HTTP calls, not cached
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.set_val("DebugMode", True)
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "SHOULD_NOT_CALL"}}]}))
+        src_d, dst_d = s("English"), s("Korean")
+        out_dbg = mod.call("Translate", s(overflow_input), src_d, dst_d).to_str()
+        assert "too many markup" in out_dbg, f"Expected debug error mentioning 'too many markup', got {out_dbg!r}"
+        assert src_d.to_str() == "UTF8" and dst_d.to_str() == "UTF8"
+        assert len(mod.host.requests) == 0
+        assert mod.get("CacheKeys").size() == 0 and mod.get("CacheValues").size() == 0
+
+    def test_round6_protect_markup_and_ass_perf() -> None:
+        mod.reset()
+        toks, parts, ov = ASArray(), ASArray(), Box(False)
+        evil_ass = "{\\" * 5000
+        t0 = time.perf_counter()
+        mod.call("ProtectMarkup", s(evil_ass), toks, parts, ov)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 1.0, f"ProtectMarkup('{{\\' * 5000) took {elapsed:.3f}s (expected < 1.0s)"
+        assert ov.v is False
+        assert toks.size() == 0 and parts.size() == 0
+
+        assert mod.call("FindAssTagEnd", s("{\\" + "a" * 3000 + "}"), 0) == -1
+        assert mod.call("FindAssTagEnd", s("{\\an8}"), 0) == 5
+
+        # Pre-existing O(N^2) Windows path token rescan regression (Reviewer 1 Medium #2)
+        toks_p, parts_p, ov_p = ASArray(), ASArray(), Box(False)
+        path_run = "C:\\N" * 1000
+        t1 = time.perf_counter()
+        mod.call("ProtectMarkup", s(path_run), toks_p, parts_p, ov_p)
+        elapsed_p = time.perf_counter() - t1
+        assert elapsed_p < 1.0, f"ProtectMarkup('C:\\\\N' * 1000) took {elapsed_p:.3f}s (expected < 1.0s)"
+        assert ov_p.v is False and toks_p.size() == 0 and parts_p.size() == 0
+
+    def test_round6_nested_thinking_blocks() -> None:
+        mod.reset()
+        nested_cases = [
+            ("Hello <think><think>inner</think>outer</think> world", "Hello  world"),
+            ("Hello <thought><thought>inner</thought>outer</thought> world", "Hello  world"),
+            ("Hello <THINK><Think>inner</THINK>outer</think> world", "Hello  world"),
+            ("Hello <think><thought>x</thought>y</think> world", "Hello  world"),
+        ]
+        for raw, expected in nested_cases:
+            assert mod.call("StripThinkingBlocks", s(raw)).to_str() == expected, f"Failed nested strip for {raw!r}"
+            assert mod.call("HasUnclosedThinkingTag", s(raw)) is False, f"Expected closed for {raw!r}"
+
+        prefill = "reasoning\n</think>\n안녕"
+        assert mod.call("CleanTranslatedText", s(prefill), s("Korean"), s("hi")).to_str() == "안녕"
+        assert mod.call("HasUnclosedThinkingTag", s(prefill)) is False
+
+        unclosed_cases = [
+            ("Hello <think>unclosed", None),
+            ("<think>a</thought>", None),
+            ("<think><think>inner</think>", None),
+            ("<thought>a</think>", None),
+            # Cross-nested / mismatched pairs must NOT drop visible text or bypass HasUnclosedThinkingTag
+            ("<think>a<thought>b</think>c</thought>d", "c"),
+            ("<thought>a</think>b<think>c</thought>d", "b"),
+            ("<think>a</thought>b</think>c", "b"),
+        ]
+        for raw, keep_text in unclosed_cases:
+            stripped = mod.call("StripThinkingBlocks", s(raw)).to_str()
+            assert mod.call("HasUnclosedThinkingTag", s(raw)) is True, f"Expected unclosed/mismatched for {raw!r}"
+            if keep_text is not None:
+                assert keep_text in stripped, f"Visible text {keep_text!r} dropped from {raw!r}: {stripped!r}"
+
+        # O(N) perf for deeply nested <think> blocks (cached 4-tag scan indices)
+        t0 = time.perf_counter()
+        deep_out = mod.call("StripThinkingBlocks", s("<think>" * 5000 + "</think>" * 5000 + "END")).to_str()
+        elapsed = time.perf_counter() - t0
+        assert deep_out == "END", f"Expected 'END', got {deep_out!r}"
+        assert elapsed < 1.0, f"Deep nested StripThinkingBlocks took {elapsed:.3f}s (expected < 1.0s)"
+
+    def test_round6_server_logout_clears_cache() -> None:
+        mod.reset()
+        cache_key = s("http://localhost:1234/|en|ko|hello")
+        mod.call("PutCachedTranslation", cache_key, s("안녕"))
+        assert mod.get("CacheKeys").size() == 1 and mod.get("CacheValues").size() == 1
+        assert mod.call("GetCachedTranslation", cache_key).to_str() == "안녕"
+
+        mod.set_str("http_url", "http://localhost:1234/")
+        mod.set_val("http_url_normalized", True)
+        mod.set_str("runtime_model", "qwen")
+        mod.set_str("api_key", "sk-lm-secret")
+        mod.set_str("last_error", "some error")
+
+        mod.call("ServerLogout")
+        assert mod.get("http_url").to_str() == ""
+        assert mod.get("http_url_normalized") is False
+        assert mod.get("runtime_model").to_str() == ""
+        assert mod.get("api_key").to_str() == ""
+        assert mod.get("last_error").to_str() == ""
+        assert mod.get("CacheKeys").size() == 0
+        assert mod.get("CacheValues").size() == 0
+        assert mod.call("GetCachedTranslation", cache_key).to_str() == ""
+
+        # Also verify Translate after ServerLogout does not hit cache or reuse cleared credentials/model
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("model=qwen;key=sk-lm-cache")).to_str() == "200 ok"
+        mod.set_val("EnableQualityRetry", False)
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "캐시됨"}}]}))
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "로그아웃후"}}]}))
+        out1 = mod.call("Translate", s("Cache me"), s("English"), s("Korean")).to_str()
+        out2 = mod.call("Translate", s("Cache me"), s("English"), s("Korean")).to_str()
+        assert out1 == "캐시됨" and out2 == "캐시됨" and len(mod.host.requests) == 1
+        assert "sk-lm-cache" in mod.host.requests[0]["header"]
+        assert "qwen" in mod.host.requests[0]["post_data"]
+        mod.call("ServerLogout")
+        assert mod.get("CacheKeys").size() == 0 and mod.get("CacheValues").size() == 0
+        out3 = mod.call("Translate", s("Cache me"), s("English"), s("Korean")).to_str()
+        assert out3 == "로그아웃후" and len(mod.host.requests) == 2
+        assert "sk-lm-cache" not in mod.host.requests[1]["header"]
+        assert "qwen" not in mod.host.requests[1]["post_data"]
+
+    def test_round6_trim_whitespace_and_asstring_trim() -> None:
+        mod.reset()
+        # Real PotPlayer64.dll ASString.Trim() quirk: default "" strips ONLY ' ' (0x20)
+        t_default = s(" \t\r\n안녕 \t\r\n")
+        r_default = t_default.Trim()
+        assert t_default.to_str() == "\t\r\n안녕 \t\r\n"
+        assert r_default.to_str() == "\t\r\n안녕 \t\r\n"
+
+        t_explicit = s(" \t\r\n안녕 \t\r\n")
+        r_explicit = t_explicit.Trim(" \t\r\n")
+        assert t_explicit.to_str() == "안녕"
+        assert r_explicit.to_str() == "안녕"
+
+        # TrimWhitespace helper handles space, \t, \r, \n (and leaves \v/\f untouched)
+        assert mod.call("TrimWhitespace", s(" \t\r\n안녕 \t\r\n")).to_str() == "안녕"
+        assert mod.call("TrimWhitespace", s(" \t\r\n")).to_str() == ""
+        assert mod.call("TrimWhitespace", s("")).to_str() == ""
+        assert mod.call("TrimWhitespace", s("\vabc\f")).to_str() == "\vabc\f"
+
+        # Callers relying on \t/\r/\n trimming
+        assert mod.call("CleanTranslatedText", s("reasoning\n</think>\n안녕"), s("Korean"), s("hi")).to_str() == "안녕"
+        assert mod.call("CleanTranslatedText", s("\t\r\n```ko\n안녕\n```\r\n\t"), s("Korean"), s("hi")).to_str() == "안녕"
+        assert mod.call("NormalizeBaseUrl", s("\thttp://localhost:1234\r\n")).to_str() == "http://localhost:1234/"
+        assert mod.call("SanitizeApiKey", s(" \tsk-test-1234\r\n")).to_str() == "sk-test-1234"
+        assert mod.call("ExtractNonEmptyJsonString", JsonValue("\n\t\r ")).to_str() == ""
+
+        # Whitespace-only subtitle returns "" with 0 HTTP calls
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.host.reset()
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "SHOULD_NOT_CALL"}}]}))
+        assert mod.call("Translate", s(" \t\r\n"), s("English"), s("Korean")).to_str() == ""
+        assert len(mod.host.requests) == 0
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
@@ -3741,6 +4044,12 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("Markup cleanup, M3 pair/hallucination checks, M4 fences/safeguard, quality gate & retry", test_markup_cleanup_and_quality_gate)
     runner.check("Round 5 M2 markup protection (<cough>, WebVTT <v>, ASS \\N/\\n/\\h, Windows path)", test_round5_markup_and_ass_escapes)
     runner.check("Round 5 H5 URL-encoding, H6 unclosed/mismatched thinking, H3/M6 prompt & retry guards", test_round5_url_encoding_thinking_and_retry_guards)
+    runner.check("Round 6 H1 URL-encoding Turkish FPs & bridged %20 TPs", test_round6_url_encoding_fp_and_tp)
+    runner.check("Round 6 H2 ProtectMarkup overflow abort (>128 fragments)", test_round6_markup_overflow_abort)
+    runner.check("Round 6 H3 O(N) ProtectMarkup & FindAssTagEnd 2048-char cap", test_round6_protect_markup_and_ass_perf)
+    runner.check("Round 6 M2 nested <think>/<thought> depth tracking & prefill", test_round6_nested_thinking_blocks)
+    runner.check("Round 6 M3 direct ServerLogout() clears state & cache", test_round6_server_logout_clears_cache)
+    runner.check("Round 6 D1 TrimWhitespace & PotPlayer64.dll ASString.Trim() quirk", test_round6_trim_whitespace_and_asstring_trim)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 
