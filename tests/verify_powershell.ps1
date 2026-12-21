@@ -211,6 +211,53 @@ function Invoke-PowerShellCommand {
 	return Invoke-PowerShellProcess -Arguments $allArgs -WorkingDirectory $WorkingDirectory
 }
 
+function Invoke-BestEffortCollisionPathProbe {
+	param(
+		[string[]]$Paths,
+		[string]$PowerShellLocation = "",
+		[string]$WorkingDirectory = ""
+	)
+
+	$installScriptLiteral = $script:InstallScript.Replace("'", "''")
+	$lines = New-Object System.Collections.Generic.List[string]
+	$lines.Add("`$ErrorActionPreference = 'Stop'")
+	$lines.Add("`$tokens = `$null")
+	$lines.Add("`$errors = `$null")
+	$lines.Add("`$ast = [System.Management.Automation.Language.Parser]::ParseFile('$installScriptLiteral', [ref]`$tokens, [ref]`$errors)")
+	$lines.Add("if (`$errors.Count -ne 0) { throw 'Install script parse errors detected during collision helper extraction' }")
+	$lines.Add("`$funcs = `$ast.FindAll({ param(`$n) `$n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, `$false)")
+	$lines.Add("`$wanted = @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Get-ComparablePath', 'Get-BestEffortCollisionPath')")
+	$lines.Add("foreach (`$f in `$funcs) { if (`$wanted -contains `$f.Name) { Invoke-Expression `$f.Extent.Text } }")
+	if (-not [string]::IsNullOrWhiteSpace($PowerShellLocation)) {
+		$locLiteral = $PowerShellLocation.Replace("'", "''")
+		$lines.Add("Set-Location -LiteralPath '$locLiteral'")
+		if (-not [string]::IsNullOrWhiteSpace($WorkingDirectory)) {
+			$lines.Add("`$psLoc = `$ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath")
+			$lines.Add("`$netLoc = [System.IO.Directory]::GetCurrentDirectory()")
+			$lines.Add("if ([System.StringComparer]::OrdinalIgnoreCase.Equals(`$psLoc, `$netLoc)) { throw 'Test setup failed: PowerShell location equals .NET current directory' }")
+		}
+	}
+	foreach ($p in $Paths) {
+		$pLiteral = $p.Replace("'", "''")
+		$lines.Add("Write-Output ('CASE|' + (Get-BestEffortCollisionPath -Path '$pLiteral'))")
+	}
+	$cmd = $lines -join "`r`n"
+	$res = Invoke-PowerShellCommand -Command $cmd -WorkingDirectory $WorkingDirectory
+	if ($res.ExitCode -ne 0) {
+		throw "Collision path probe failed with exit code $($res.ExitCode): $($res.Combined)"
+	}
+	$results = New-Object System.Collections.Generic.List[string]
+	foreach ($line in ($res.StdOut -split '\r?\n')) {
+		if ($line.StartsWith("CASE|", [System.StringComparison]::Ordinal)) {
+			$results.Add($line.Substring(5))
+		}
+	}
+	if ($results.Count -ne $Paths.Length) {
+		throw "Expected $($Paths.Length) collision probe results, got $($results.Count). Output: $($res.Combined)"
+	}
+	return $results.ToArray()
+}
+
 function Get-Sha256 {
 	param(
 		[string]$Path
@@ -899,6 +946,128 @@ Write-Output `$expanded
 		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($expanded, $expected)) "Expected '$expected', got '$expanded'"
 	}
 
+	Invoke-Test "Install: Get-BestEffortCollisionPath rejects device UNC prefixes and non-FileSystem providers" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "collision-provider-prefix"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$paths = @(
+			"\\.\UNC\server\share\file.as",
+			"FileSystem::\\.\UNC\server\share\file.as",
+			"\\?\UNC\server\share\file.as",
+			"FileSystem::\\?\UNC\server\share\file.as",
+			"Registry::HKEY_LOCAL_MACHINE\SOFTWARE\target.as",
+			"Microsoft.PowerShell.Core\Registry::HKEY_LOCAL_MACHINE\SOFTWARE\target.as",
+			"Env::TEMP",
+			"FooBar::C:\foo.as",
+			"UnknownProvider::target.as"
+		)
+		$results = Invoke-BestEffortCollisionPathProbe -Paths $paths -WorkingDirectory $caseDir
+		for ($i = 0; $i -lt $paths.Length; $i++) {
+			Assert-Equal "" $results[$i] "Expected empty collision path for '$($paths[$i])'"
+		}
+	}
+
+	Invoke-Test "Install: Get-BestEffortCollisionPath resolves FileSystem:: relative to PowerShell location" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "collision-ps-location"
+		$psDir = Join-Path -Path $caseDir -ChildPath "ps-dir"
+		$cwdDir = Join-Path -Path $caseDir -ChildPath "cwd-dir"
+		[System.IO.Directory]::CreateDirectory($psDir) | Out-Null
+		[System.IO.Directory]::CreateDirectory($cwdDir) | Out-Null
+		$paths = @(
+			"FileSystem::target.as",
+			"Microsoft.PowerShell.Core\FileSystem::target.as"
+		)
+		$results = Invoke-BestEffortCollisionPathProbe -Paths $paths -PowerShellLocation $psDir -WorkingDirectory $cwdDir
+		$expected = [System.IO.Path]::GetFullPath((Join-Path -Path $psDir -ChildPath "target.as"))
+		$wrong = [System.IO.Path]::GetFullPath((Join-Path -Path $cwdDir -ChildPath "target.as"))
+		for ($i = 0; $i -lt $paths.Length; $i++) {
+			Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($results[$i], $expected)) "Expected '$expected' for '$($paths[$i])', got '$($results[$i])'"
+			Assert-True (-not [System.StringComparer]::OrdinalIgnoreCase.Equals($results[$i], $wrong)) "Collision path for '$($paths[$i])' must not resolve against .NET current directory '$wrong'"
+		}
+	}
+
+	Invoke-Test "Install: Get-BestEffortCollisionPath normalizes post-resolution extended prefix and mocked relative/UNC results" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "collision-post-resolution"
+		$psDir = Join-Path -Path $caseDir -ChildPath "ps-dir"
+		[System.IO.Directory]::CreateDirectory($psDir) | Out-Null
+		$probePath = Join-Path -Path $caseDir -ChildPath "post-resolution-probe.ps1"
+		$probeTemplate = @'
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('__INSTALL_SCRIPT__', [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'Install script parse errors detected during post-resolution probe extraction' }
+$funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)
+$wanted = @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Get-ComparablePath', 'Get-BestEffortCollisionPath')
+foreach ($f in $funcs) {
+	if ($wanted -contains $f.Name) {
+		Invoke-Expression $f.Extent.Text
+	}
+}
+Set-Location -LiteralPath '__PS_DIR__'
+$extRoot = '\\?\' + '__PS_DIR__'
+New-PSDrive -Name ExtCollisionTest -PSProvider FileSystem -Root $extRoot -Scope Global | Out-Null
+try {
+	$extResult = Get-BestEffortCollisionPath -Path 'ExtCollisionTest:\target.as'
+	Write-Output ('EXT|' + $extResult)
+}
+finally {
+	Remove-PSDrive -Name ExtCollisionTest -ErrorAction SilentlyContinue
+}
+$realFunc = $funcs | Where-Object { $_.Name -eq 'Get-BestEffortCollisionPath' } | Select-Object -First 1
+$callText = '$resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($candidate, [ref]$provider, [ref]$drive)'
+$q = [char]39
+$mockRelativeReplacement = '$provider = Get-PSProvider -PSProvider FileSystem; $resolved = ' + $q + 'mock-relative.as' + $q
+$mockRelativeText = $realFunc.Extent.Text.Replace('function Get-BestEffortCollisionPath', 'function Get-BestEffortCollisionPathMockRelative').Replace($callText, $mockRelativeReplacement)
+Invoke-Expression $mockRelativeText
+$mockRelativeResult = Get-BestEffortCollisionPathMockRelative -Path 'any.as'
+Write-Output ('MOCKREL|' + $mockRelativeResult)
+$mockExtendedTarget = Join-Path -Path '__PS_DIR__' -ChildPath 'mock-extended.as'
+$mockExtendedReplacement = '$provider = Get-PSProvider -PSProvider FileSystem; $resolved = ' + $q + '\\?\' + $q + ' + $mockExtendedTarget'
+$mockExtendedText = $realFunc.Extent.Text.Replace('function Get-BestEffortCollisionPath', 'function Get-BestEffortCollisionPathMockExtended').Replace($callText, $mockExtendedReplacement)
+Invoke-Expression $mockExtendedText
+$mockExtendedResult = Get-BestEffortCollisionPathMockExtended -Path 'any.as'
+Write-Output ('MOCKEXT|' + $mockExtendedResult)
+$mockUncReplacement = '$provider = Get-PSProvider -PSProvider FileSystem; $resolved = ' + $q + '\\?\UNC\server\share\file.as' + $q
+$mockUncText = $realFunc.Extent.Text.Replace('function Get-BestEffortCollisionPath', 'function Get-BestEffortCollisionPathMockUnc').Replace($callText, $mockUncReplacement)
+Invoke-Expression $mockUncText
+$mockUncResult = Get-BestEffortCollisionPathMockUnc -Path 'any.as'
+Write-Output ('MOCKUNC|' + $mockUncResult)
+$mockDriveUncReplacement = '$provider = Get-PSProvider -PSProvider FileSystem; $resolved = ' + $q + '\\.\UNC\server\share\file.as' + $q
+$mockDriveUncText = $realFunc.Extent.Text.Replace('function Get-BestEffortCollisionPath', 'function Get-BestEffortCollisionPathMockDriveUnc').Replace($callText, $mockDriveUncReplacement)
+Invoke-Expression $mockDriveUncText
+$mockDriveUncResult = Get-BestEffortCollisionPathMockDriveUnc -Path 'any.as'
+Write-Output ('MOCKDRIVEUNC|' + $mockDriveUncResult)
+'@
+		$probeText = $probeTemplate.Replace("__INSTALL_SCRIPT__", $script:InstallScript.Replace("'", "''")).Replace("__PS_DIR__", $psDir.Replace("'", "''"))
+		[System.IO.File]::WriteAllText($probePath, $probeText, (New-Object System.Text.UTF8Encoding($false)))
+		$res = Invoke-ScriptFile -ScriptPath $probePath
+		Assert-Equal 0 $res.ExitCode "Expected post-resolution probe to exit 0. Output: $($res.Combined)"
+		$lines = @($res.StdOut -split '\r?\n')
+		$extLine = @($lines | Where-Object { $_.StartsWith("EXT|", [System.StringComparison]::Ordinal) }) | Select-Object -First 1
+		$mockRelLine = @($lines | Where-Object { $_.StartsWith("MOCKREL|", [System.StringComparison]::Ordinal) }) | Select-Object -First 1
+		$mockExtLine = @($lines | Where-Object { $_.StartsWith("MOCKEXT|", [System.StringComparison]::Ordinal) }) | Select-Object -First 1
+		$mockUncLine = @($lines | Where-Object { $_.StartsWith("MOCKUNC|", [System.StringComparison]::Ordinal) }) | Select-Object -First 1
+		$mockDriveUncLine = @($lines | Where-Object { $_.StartsWith("MOCKDRIVEUNC|", [System.StringComparison]::Ordinal) }) | Select-Object -First 1
+		Assert-True ($null -ne $extLine) "Missing EXT probe output. Output: $($res.Combined)"
+		Assert-True ($null -ne $mockRelLine) "Missing MOCKREL probe output. Output: $($res.Combined)"
+		Assert-True ($null -ne $mockExtLine) "Missing MOCKEXT probe output. Output: $($res.Combined)"
+		Assert-True ($null -ne $mockUncLine) "Missing MOCKUNC probe output. Output: $($res.Combined)"
+		Assert-True ($null -ne $mockDriveUncLine) "Missing MOCKDRIVEUNC probe output. Output: $($res.Combined)"
+		$expectedTarget = [System.IO.Path]::GetFullPath((Join-Path -Path $psDir -ChildPath "target.as"))
+		$expectedMockRelative = [System.IO.Path]::GetFullPath((Join-Path -Path $psDir -ChildPath "mock-relative.as"))
+		$expectedMockExtended = [System.IO.Path]::GetFullPath((Join-Path -Path $psDir -ChildPath "mock-extended.as"))
+		$extResult = $extLine.Substring(4)
+		$mockRelResult = $mockRelLine.Substring(8)
+		$mockExtResult = $mockExtLine.Substring(8)
+		$mockUncResult = $mockUncLine.Substring(8)
+		$mockDriveUncResult = $mockDriveUncLine.Substring(13)
+		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($extResult, $expectedTarget)) "Expected post-resolution extended prefix '$expectedTarget', got '$extResult'"
+		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($mockRelResult, $expectedMockRelative)) "Expected mocked non-rooted resolution '$expectedMockRelative', got '$mockRelResult'"
+		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($mockExtResult, $expectedMockExtended)) "Expected mocked extended resolution '$expectedMockExtended', got '$mockExtResult'"
+		Assert-Equal "" $mockUncResult "Expected mocked post-resolution \\?\UNC\ result to be empty"
+		Assert-Equal "" $mockDriveUncResult "Expected mocked post-resolution \\.\UNC\ result to be empty"
+	}
+
 	Invoke-Test "Install: non-.as destination rejected" {
 		$caseDir = Join-Path -Path $instBase -ChildPath "non-as"
 		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
@@ -1209,6 +1378,80 @@ Write-Output `$expanded
 		Assert-True ($r5.ExitCode -ne 0) "Expected non-zero exit for FileSystem::\\?\ SourcePath colliding with LogPath"
 		Assert-Equal $srcHashBefore (Get-Sha256 -Path $src) "SourcePath SHA-256 must remain unchanged on FileSystem::\\?\ collision"
 		Assert-True (-not ([System.IO.File]::ReadAllText($src)).Contains("ERROR")) "SourcePath must not be overwritten with ERROR log on FileSystem::\\?\ collision"
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: FileSystem:://?/ SourcePath alias collides with LogPath and leaves target untouched" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "filesystem-forward-extended-collision"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$src = Join-Path -Path $caseDir -ChildPath "src.as"
+		$dstMissing = Join-Path -Path $caseDir -ChildPath "dst-missing.as"
+		[System.IO.File]::WriteAllText($src, "// forward-slash FileSystem extended source bytes - must remain untouched`r`nstring GetVersion() { return `"1`"; }`r`n")
+		$srcBytesBefore = [System.IO.File]::ReadAllBytes($src)
+		$srcHashBefore = Get-Sha256 -Path $src
+
+		$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", ("FileSystem:://?/" + $src), "-DestinationPath", $dstMissing, "-LogPath", $src)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for FileSystem:://?/ SourcePath colliding with LogPath"
+		$unwrapped = $res.Combined -replace '\r?\n', ''
+		Assert-True ($unwrapped -match "Log path and source path must not refer to the same file") "Expected collision rejection for FileSystem:://?/ SourcePath. Output: $($res.Combined)"
+		Assert-True (-not (Test-Path -LiteralPath $dstMissing -PathType Leaf)) "Destination must not be created on FileSystem:://?/ collision"
+		$srcBytesAfter = [System.IO.File]::ReadAllBytes($src)
+		Assert-Equal $srcHashBefore (Get-Sha256 -Path $src) "SourcePath SHA-256 must remain unchanged on FileSystem:://?/ collision"
+		Assert-Equal $srcBytesBefore.Length $srcBytesAfter.Length "SourcePath byte length must remain unchanged on FileSystem:://?/ collision"
+		for ($i = 0; $i -lt $srcBytesBefore.Length; $i++) {
+			if ($srcBytesBefore[$i] -ne $srcBytesAfter[$i]) {
+				throw "SourcePath byte mismatch at offset $i on FileSystem:://?/ collision"
+			}
+		}
+		Assert-True (-not ([System.IO.File]::ReadAllText($src)).Contains("ERROR")) "SourcePath must not be overwritten with ERROR log on FileSystem:://?/ collision"
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: non-FileSystem provider prefixes do not falsely collide with same-named LogPath files" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "provider-prefix-no-collision"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$cases = @(
+			@{ ProviderPath = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\target.as"; LogName = "Registry" },
+			@{ ProviderPath = "Env::TEMP"; LogName = "Env" },
+			@{ ProviderPath = "FooBar::C:\foo.as"; LogName = "FooBar" },
+			@{ ProviderPath = "UnknownProvider::target.as"; LogName = "UnknownProvider" }
+		)
+		foreach ($entry in $cases) {
+			$logPath = Join-Path -Path $caseDir -ChildPath $entry.LogName
+			[System.IO.File]::WriteAllText($logPath, "// preexisting placeholder for " + $entry.LogName)
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $entry.ProviderPath, "-LogPath", $logPath) -WorkingDirectory $caseDir
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for provider-qualified DestinationPath '$($entry.ProviderPath)'"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -notmatch "Log path and destination path must not refer to the same file") "Provider-qualified DestinationPath '$($entry.ProviderPath)' must not falsely collide with LogPath '$logPath'. Output: $($res.Combined)"
+			Assert-True ($unwrapped -match "must not contain colons outside a drive prefix") "Expected destination syntax rejection for '$($entry.ProviderPath)'. Output: $($res.Combined)"
+			$logLines = @(Get-Content -LiteralPath $logPath)
+			Assert-Equal "ERROR" $logLines[0] "Expected ERROR log rather than skipped false collision log for '$($entry.ProviderPath)'"
+			Assert-True (($logLines -join " ") -match "must not contain colons outside a drive prefix") "Expected destination validation detail in ERROR log for '$($entry.ProviderPath)'"
+		}
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: device UNC paths do not falsely collide with relative UNC files" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "device-unc-no-collision"
+		$relativeUncDir = Join-Path -Path $caseDir -ChildPath "UNC\server\share"
+		[System.IO.Directory]::CreateDirectory($relativeUncDir) | Out-Null
+		$logPath = Join-Path -Path $relativeUncDir -ChildPath "file.as"
+		$dstGood = Join-Path -Path $caseDir -ChildPath "good.as"
+		$devicePaths = @(
+			"\\.\UNC\server\share\file.as",
+			"FileSystem::\\.\UNC\server\share\file.as",
+			"\\?\UNC\server\share\file.as"
+		)
+		foreach ($devicePath in $devicePaths) {
+			[System.IO.File]::WriteAllText($logPath, "// preexisting placeholder for device UNC test")
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $devicePath, "-DestinationPath", $dstGood, "-LogPath", $logPath) -WorkingDirectory $caseDir
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for device UNC SourcePath '$devicePath'"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -notmatch "Log path and source path must not refer to the same file") "Device UNC SourcePath '$devicePath' must not falsely collide with relative UNC LogPath '$logPath'. Output: $($res.Combined)"
+			$logLines = @(Get-Content -LiteralPath $logPath)
+			Assert-Equal "ERROR" $logLines[0] "Expected ERROR log rather than skipped false collision log for '$devicePath'"
+		}
+		Assert-True (-not (Test-Path -LiteralPath $dstGood -PathType Leaf)) "Destination must not be created for invalid device UNC SourcePath"
 		Assert-NoTempFilesInDir -DirectoryPath $caseDir
 	}
 
