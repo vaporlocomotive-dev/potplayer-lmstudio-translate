@@ -571,6 +571,19 @@ try {
 		Assert-True ($resHkcu.ExitCode -ne 0) "Expected non-zero exit for relative path from HKCU:\"
 	}
 
+	Invoke-Test "Build: UNC and network paths rejected" {
+		$badOutputs = @(
+			"\\server\share\out",
+			"//server/share/out"
+		)
+		foreach ($bad in $badOutputs) {
+			$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $bad)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for UNC OutputDir '$bad'"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -match "UNC or network path") "Expected UNC path rejection for '$bad'. Output: $($res.Combined)"
+		}
+	}
+
 	Invoke-Test "Build: -OutputDir '.\LICENSE\' (trailing slash on existing file) rejected" {
 		$licensePath = Join-Path -Path $script:RepoRoot -ChildPath "LICENSE"
 		$licenseHashBefore = Get-Sha256 -Path $licensePath

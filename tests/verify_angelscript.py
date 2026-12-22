@@ -4028,6 +4028,74 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.call("Translate", s(" \t\r\n"), s("English"), s("Korean")).to_str() == ""
         assert len(mod.host.requests) == 0
 
+    def test_round7_crossed_markup_and_extended_url_escapes() -> None:
+        mod.reset()
+        # Crossed HTML pairs must be rejected even when every token appears exactly once.
+        toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__"), s("__POT_TAG_D__")])
+        parts = ASArray([s("<b>"), s("<i>"), s("</i>"), s("</b>")])
+        nested = s("__POT_TAG_A____POT_TAG_B__x__POT_TAG_C____POT_TAG_D__")
+        assert mod.call("HasInvalidProtectedTokens", nested, toks, parts) is False
+        crossed = s("__POT_TAG_A____POT_TAG_B__x__POT_TAG_D____POT_TAG_C__")
+        assert mod.call("HasInvalidProtectedTokens", crossed, toks, parts) is True
+        # A pre-existing stray trailing closing tag is preserved (not a crossed pair).
+        stray_toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__")])
+        stray_parts = ASArray([s("<i>"), s("</i>"), s("</i>")])
+        assert mod.call("HasInvalidProtectedTokens", s("__POT_TAG_A__x__POT_TAG_B____POT_TAG_C__"), stray_toks, stray_parts) is False
+        assert mod.call("HasInvalidProtectedTokens", s("__POT_TAG_B____POT_TAG_A__"), stray_toks, stray_parts) is True
+
+        # End-to-end: crossed tag output is rejected and not cached; retry disabled keeps 1 request.
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.set_val("EnableQualityRetry", False)
+        mod.host.queue_response(
+            200,
+            json.dumps({"choices": [{"message": {"content": "__POT_TAG_A____POT_TAG_B__번역__POT_TAG_D____POT_TAG_C__"}, "finish_reason": "stop"}]}),
+        )
+        crossed_out = mod.call("Translate", s("<b><i>Hello</i></b>"), s("English"), s("Korean")).to_str()
+        assert crossed_out == "", f"Crossed markup output must be rejected, got {crossed_out!r}"
+        assert mod.get("CacheKeys").size() == 0
+        assert len(mod.host.requests) == 1
+
+        # Extended URL escapes are detected and decoded, including single escapes in output.
+        escape_cases = [
+            ("a/b", "a%2Fb"),
+            ("a=b", "a%3Db"),
+            ("a;b", "a%3Bb"),
+            ("1<2>3", "1%3C2%3E3"),
+            ("[x]{y}|z", "%5Bx%5D%7By%7D%7Cz"),
+            ("a^b_c~d", "a%5Eb%5Fc%7Ed"),
+            ("a+b*c-d", "a%2Bb%2Ac%2Dd"),
+        ]
+        for original, encoded in escape_cases:
+            assert mod.call("IsLikelyUrlEncodedOutput", s(encoded), s(original)) is True, (
+                f"Expected URL-encoded detection for {encoded!r} against {original!r}"
+            )
+            assert mod.call("ContainsUrlEncodedToken", s(encoded), s(original)) is True
+            cleaned = mod.call("CleanTranslatedText", s(encoded), s("English"), s(original)).to_str()
+            assert cleaned == original, f"CleanTranslatedText({encoded!r}) = {cleaned!r}, expected {original!r}"
+
+        # Numeric Turkish percentage forms without hex letters must stay false positives.
+        for original, model_out in [
+            ("28% of this", "Bunun %28'i"),
+            ("22% of users", "%22 kullanıcı"),
+            ("25% and 27%", "Bunun %25'i ve %27'si"),
+        ]:
+            assert mod.call("IsLikelyUrlEncodedOutput", s(model_out), s(original)) is False, (
+                f"Unexpected URL-encoding false positive for {model_out!r} against {original!r}"
+            )
+            cleaned = mod.call("CleanTranslatedText", s(model_out), s("Turkish"), s(original)).to_str()
+            assert cleaned == model_out, f"Non-URL output altered: {cleaned!r} != {model_out!r}"
+
+        # Existing literal escapes and URL-contained escapes must not be flagged or corrupted.
+        assert mod.call("IsLikelyUrlEncodedOutput", s("a%2Fb"), s("a%2Fb")) is False
+        url_text = "Visit https://example.com/a%2Fb"
+        assert mod.call("IsLikelyUrlEncodedOutput", s(url_text), s(url_text)) is False
+        assert mod.call("CleanTranslatedText", s(url_text), s("English"), s(url_text)).to_str() == url_text
+
+        # Case-insensitive code-fence language tag (e.g. ```KO) is stripped cleanly.
+        assert mod.call("StripMarkdownCodeFence", s("```KO\n안녕\n```"), s("Korean")).to_str() == "안녕"
+
+    runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)

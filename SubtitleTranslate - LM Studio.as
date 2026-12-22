@@ -1424,6 +1424,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		}
 		else
 		{
+			string secretDelim = " \t\r\n\"';,&#)]}>\\";
 			while (valueEnd < len)
 			{
 				string ch = text.substr(valueEnd, 1);
@@ -1432,15 +1433,19 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 					valueEnd += mask.length();
 					continue;
 				}
-				if (IsSecretDelimiter(ch)) break;
+				if (secretDelim.find(ch) >= 0) break;
 				valueEnd++;
 			}
 		}
 
 		if (valueEnd > valueStart)
 		{
-			string foundVal = text.substr(valueStart, valueEnd - valueStart);
-			if (foundVal != mask)
+			bool alreadyMasked = false;
+			if (valueEnd - valueStart == mask.length())
+			{
+				alreadyMasked = (text.substr(valueStart, valueEnd - valueStart) == mask);
+			}
+			if (!alreadyMasked)
 			{
 				outText += text.substr(outPos, valueStart - outPos) + mask;
 				outPos = valueEnd;
@@ -2117,8 +2122,9 @@ bool HasInvalidProtectedTokens(string text, array<string> &in protectedTokens, a
 		tokenPositions.insertLast(firstPos);
 	}
 
-	array<string> openTagNames;
-	array<int> openTagIndices;
+	array<int> tagPositions;
+	array<int> tagClosingFlags;
+	array<string> tagBaseNames;
 	int partCount = protectedParts.size();
 	for (int i = 0; i < partCount && i < tokCount; i++)
 	{
@@ -2138,23 +2144,58 @@ bool HasInvalidProtectedTokens(string text, array<string> &in protectedTokens, a
 		string baseName = ToAsciiLower(dotIdx >= 0 ? rawName.substr(0, dotIdx) : rawName);
 		if (baseName == "br" || baseName == "hr") continue;
 
-		if (!isClosing)
+		tagPositions.insertLast(tokenPositions[i]);
+		tagBaseNames.insertLast(baseName);
+		tagClosingFlags.insertLast(isClosing ? 1 : 0);
+	}
+
+	// Validate tag pairs in the order placeholders appear in the translated output (LIFO nesting).
+	array<string> openTagNames;
+	int totalTags = tagPositions.size();
+	int lastPos = -1;
+	for (int step = 0; step < totalTags; step++)
+	{
+		int best = -1;
+		int bestPos = 2147483647;
+		for (int j = 0; j < totalTags; j++)
+		{
+			int p = tagPositions[j];
+			if (p > lastPos && p < bestPos)
+			{
+				bestPos = p;
+				best = j;
+			}
+		}
+		if (best < 0) break;
+		lastPos = bestPos;
+
+		string baseName = tagBaseNames[best];
+		if (tagClosingFlags[best] == 0)
 		{
 			openTagNames.insertLast(baseName);
-			openTagIndices.insertLast(i);
 		}
 		else
 		{
+			int matchIdx = -1;
 			for (int k = openTagNames.size() - 1; k >= 0; k--)
 			{
 				if (openTagNames[k] == baseName)
 				{
-					int openIdx = openTagIndices[k];
-					if (tokenPositions[openIdx] >= tokenPositions[i]) return true;
-					openTagNames.removeAt(k);
-					openTagIndices.removeAt(k);
+					matchIdx = k;
 					break;
 				}
+			}
+			if (matchIdx < 0)
+			{
+				for (int k = 0; k < totalTags; k++)
+				{
+					if (tagClosingFlags[k] == 0 && tagPositions[k] > lastPos && tagBaseNames[k] == baseName) return true;
+				}
+			}
+			else
+			{
+				if (matchIdx != openTagNames.size() - 1) return true;
+				openTagNames.removeAt(matchIdx);
 			}
 		}
 	}
@@ -2505,6 +2546,19 @@ string DecodeCommonUrlEscapes(string text)
 	text.replace("%7b", "{");
 	text.replace("%7D", "}");
 	text.replace("%7d", "}");
+	text.replace("%3C", "<");
+	text.replace("%3c", "<");
+	text.replace("%3E", ">");
+	text.replace("%3e", ">");
+	text.replace("%5E", "^");
+	text.replace("%5e", "^");
+	text.replace("%5F", "_");
+	text.replace("%5f", "_");
+	text.replace("%60", "`");
+	text.replace("%7C", "|");
+	text.replace("%7c", "|");
+	text.replace("%7E", "~");
+	text.replace("%7e", "~");
 	// Decode literal percent last so double-encoded tokens like %2520 are not decoded twice.
 	text.replace("%25", "%");
 	return text;
@@ -3684,6 +3738,24 @@ bool HasNewUtf8PercentSequence(string text, string originalText)
 	return false;
 }
 
+int CountNewLetterHexEscapes(string textLower, string origLower)
+{
+	string list = "%2a %2b %2c %2d %2e %2f %3a %3b %3c %3d %3e %3f %5b %5c %5d %5e %5f %7b %7c %7d %7e";
+	int total = 0;
+	int pos = 0;
+	int listLen = list.length();
+	while (pos < listLen)
+	{
+		int sp = list.find(" ", pos);
+		string needle = sp < 0 ? list.substr(pos) : list.substr(pos, sp - pos);
+		int diff = CountSubstr(textLower, needle) - CountSubstr(origLower, needle);
+		if (diff > 0) total += diff;
+		if (sp < 0) break;
+		pos = sp + 1;
+	}
+	return total;
+}
+
 bool IsLikelyUrlEncodedOutput(string text, string originalText)
 {
 	if (text.empty() || text.find("%") < 0) return false;
@@ -3701,6 +3773,7 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 
 	if (CountSubstr(textLower, "%0a") > CountSubstr(origLower, "%0a")) return true;
 	if (CountSubstr(textLower, "%0d") > CountSubstr(origLower, "%0d")) return true;
+	if (CountNewLetterHexEscapes(textLower, origLower) > 0) return true;
 
 	int newLeftAdjSpace = CountLeftAdjacentPercent20(textLower) - CountLeftAdjacentPercent20(origLower);
 	if (newLeftAdjSpace > 0) return true;
@@ -3829,6 +3902,7 @@ bool IsAllowedCodeFenceLanguage(string tag, string dstLang)
 	if (trimmed.empty()) return false;
 
 	string lower = ToAsciiLower(trimmed);
+	trimmed = lower;
 
 	if (lower == "text" || lower == "txt" || lower == "plain" || lower == "plaintext" || lower == "srt" || lower == "ass" || lower == "ssa" || lower == "vtt" || lower == "sub" || lower == "subtitle" || lower == "subtitles" || lower == "md" || lower == "markdown" || lower == "html" || lower == "xml")
 	{
@@ -4048,6 +4122,7 @@ string Translate(string Text, string &in SrcLang, string &in DstLang)
 	string cached = GetCachedTranslation(cacheKey);
 	if (!cached.empty())
 	{
+		last_error = "";
 		SrcLang = "UTF8";
 		DstLang = "UTF8";
 		return cached;
@@ -4070,6 +4145,7 @@ string Translate(string Text, string &in SrcLang, string &in DstLang)
 	}
 	if (!HasTranslatableText(requestText, protectedTokens))
 	{
+		last_error = "";
 		SrcLang = "UTF8";
 		DstLang = "UTF8";
 		return Text;

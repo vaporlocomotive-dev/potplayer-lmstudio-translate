@@ -57,6 +57,10 @@ function Assert-SafePathSyntax {
 		throw "$Name must not use a Windows device or extended path prefix: $OriginalPath"
 	}
 
+	if ($Candidate.StartsWith("\\") -or $Candidate.StartsWith("//") -or $slashNormalized.StartsWith("\\")) {
+		throw "$Name must not be a UNC or network path: $OriginalPath"
+	}
+
 	if ($Candidate.IndexOf('*') -ge 0 -or $Candidate.IndexOf('?') -ge 0) {
 		throw "$Name must not contain wildcard characters: $OriginalPath"
 	}
