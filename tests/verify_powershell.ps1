@@ -226,7 +226,7 @@ function Invoke-BestEffortCollisionPathProbe {
 	$lines.Add("`$ast = [System.Management.Automation.Language.Parser]::ParseFile('$installScriptLiteral', [ref]`$tokens, [ref]`$errors)")
 	$lines.Add("if (`$errors.Count -ne 0) { throw 'Install script parse errors detected during collision helper extraction' }")
 	$lines.Add("`$funcs = `$ast.FindAll({ param(`$n) `$n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, `$false)")
-	$lines.Add("`$wanted = @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Get-ComparablePath', 'Get-BestEffortCollisionPath')")
+	$lines.Add("`$wanted = @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Test-UnresolvableDeviceAlias', 'Get-ComparablePath', 'Get-BestEffortCollisionPath')")
 	$lines.Add("foreach (`$f in `$funcs) { if (`$wanted -contains `$f.Name) { Invoke-Expression `$f.Extent.Text } }")
 	if (-not [string]::IsNullOrWhiteSpace($PowerShellLocation)) {
 		$locLiteral = $PowerShellLocation.Replace("'", "''")
@@ -254,6 +254,41 @@ function Invoke-BestEffortCollisionPathProbe {
 	}
 	if ($results.Count -ne $Paths.Length) {
 		throw "Expected $($Paths.Length) collision probe results, got $($results.Count). Output: $($res.Combined)"
+	}
+	return $results.ToArray()
+}
+
+function Invoke-UnresolvableDeviceAliasProbe {
+	param(
+		[string[]]$Paths
+	)
+
+	$installScriptLiteral = $script:InstallScript.Replace("'", "''")
+	$lines = New-Object System.Collections.Generic.List[string]
+	$lines.Add("`$ErrorActionPreference = 'Stop'")
+	$lines.Add("`$tokens = `$null")
+	$lines.Add("`$errors = `$null")
+	$lines.Add("`$ast = [System.Management.Automation.Language.Parser]::ParseFile('$installScriptLiteral', [ref]`$tokens, [ref]`$errors)")
+	$lines.Add("if (`$errors.Count -ne 0) { throw 'Install script parse errors detected during device alias helper extraction' }")
+	$lines.Add("`$funcs = `$ast.FindAll({ param(`$n) `$n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, `$false)")
+	$lines.Add("foreach (`$f in `$funcs) { if (`$f.Name -eq 'Test-UnresolvableDeviceAlias') { Invoke-Expression `$f.Extent.Text } }")
+	foreach ($p in $Paths) {
+		$pLiteral = $p.Replace("'", "''")
+		$lines.Add("Write-Output ('ALIAS|' + (Test-UnresolvableDeviceAlias -Path '$pLiteral'))")
+	}
+	$cmd = $lines -join "`r`n"
+	$res = Invoke-PowerShellCommand -Command $cmd
+	if ($res.ExitCode -ne 0) {
+		throw "Device alias probe failed with exit code $($res.ExitCode): $($res.Combined)"
+	}
+	$results = New-Object System.Collections.Generic.List[string]
+	foreach ($line in ($res.StdOut -split '\r?\n')) {
+		if ($line.StartsWith("ALIAS|", [System.StringComparison]::Ordinal)) {
+			$results.Add($line.Substring(6))
+		}
+	}
+	if ($results.Count -ne $Paths.Length) {
+		throw "Expected $($Paths.Length) device alias probe results, got $($results.Count). Output: $($res.Combined)"
 	}
 	return $results.ToArray()
 }
@@ -1028,6 +1063,55 @@ Write-Output `$expanded
 		}
 	}
 
+	Invoke-Test "Install: Test-UnresolvableDeviceAlias flags Volume and GLOBALROOT aliases only" {
+		$paths = @(
+			'\\?\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			'\\.\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			'\\?\GLOBALROOT\Device\HarddiskVolume1\file.as',
+			'\\.\GLOBALROOT\Device\HarddiskVolume1\file.as',
+			'FileSystem::\\?\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			'Microsoft.PowerShell.Core\FileSystem::\\.\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			('\\?\' + '\\?\' + 'Volume{00000000-0000-0000-0000-000000000000}\file.as'),
+			'//?/GLOBALROOT/Device/HarddiskVolume1/file.as',
+			'C:\tmp\Volume{test}\file.as',
+			'\\?\C:\tmp\Volume{1}\file.as',
+			'C:\tmp\GLOBALROOT\file.as'
+		)
+		$expected = @('True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'False', 'False', 'False')
+		$results = Invoke-UnresolvableDeviceAliasProbe -Paths $paths
+		for ($i = 0; $i -lt $paths.Length; $i++) {
+			Assert-Equal $expected[$i] $results[$i] "Unexpected Test-UnresolvableDeviceAlias result for '$($paths[$i])'"
+		}
+	}
+
+	Invoke-Test "Install: Get-BestEffortCollisionPath returns empty for Volume and GLOBALROOT device aliases" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "collision-device-alias"
+		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
+		$paths = @(
+			'\\?\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			'\\.\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			'\\?\GLOBALROOT\Device\HarddiskVolume1\file.as',
+			'\\.\GLOBALROOT\Device\HarddiskVolume1\file.as',
+			'FileSystem::\\?\Volume{00000000-0000-0000-0000-000000000000}\file.as',
+			'//?/Volume{00000000-0000-0000-0000-000000000000}/file.as',
+			('\\?\' + '\\?\' + 'GLOBALROOT\Device\HarddiskVolume1\file.as')
+		)
+		$results = Invoke-BestEffortCollisionPathProbe -Paths $paths -WorkingDirectory $caseDir
+		for ($i = 0; $i -lt $paths.Length; $i++) {
+			Assert-Equal "" $results[$i] "Expected empty collision path for '$($paths[$i])'"
+		}
+
+		$normalDir = Join-Path -Path $caseDir -ChildPath "Volume{test}"
+		[System.IO.Directory]::CreateDirectory($normalDir) | Out-Null
+		$normalFile = Join-Path -Path $normalDir -ChildPath "file.as"
+		[System.IO.File]::WriteAllText($normalFile, "// ordinary file in Volume{test} folder")
+		$normalResults = Invoke-BestEffortCollisionPathProbe -Paths @($normalFile, "relative.as") -PowerShellLocation $caseDir
+		$expectedNormal = [System.IO.Path]::GetFullPath($normalFile)
+		$expectedRelative = [System.IO.Path]::GetFullPath((Join-Path -Path $caseDir -ChildPath "relative.as"))
+		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($normalResults[0], $expectedNormal)) "Expected ordinary Volume{test} path '$expectedNormal', got '$($normalResults[0])'"
+		Assert-True ([System.StringComparer]::OrdinalIgnoreCase.Equals($normalResults[1], $expectedRelative)) "Expected relative CWD path '$expectedRelative', got '$($normalResults[1])'"
+	}
+
 	Invoke-Test "Install: Get-BestEffortCollisionPath resolves FileSystem:: relative to PowerShell location" {
 		$caseDir = Join-Path -Path $instBase -ChildPath "collision-ps-location"
 		$psDir = Join-Path -Path $caseDir -ChildPath "ps-dir"
@@ -1059,7 +1143,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile('__INSTALL_SCRIPT__', [ref]$tokens, [ref]$errors)
 if ($errors.Count -ne 0) { throw 'Install script parse errors detected during post-resolution probe extraction' }
 $funcs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)
-$wanted = @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Get-ComparablePath', 'Get-BestEffortCollisionPath')
+$wanted = @('Initialize-NativePathHelper', 'Remove-TrailingDirectorySeparators', 'Test-UnresolvableDeviceAlias', 'Get-ComparablePath', 'Get-BestEffortCollisionPath')
 foreach ($f in $funcs) {
 	if ($wanted -contains $f.Name) {
 		Invoke-Expression $f.Extent.Text
@@ -1610,6 +1694,85 @@ Write-Output ('MOCKDRIVEUNC|' + $mockDriveUncResult)
 		$freshLogLines = @(Get-Content -LiteralPath $freshLog)
 		Assert-Equal "ERROR" $freshLogLines[0] "First line of fresh-install rollback log must be ERROR"
 		Assert-NoTempFilesInDir -DirectoryPath $freshDestDir
+	}
+
+	Invoke-Test "Install: unresolvable Volume/GLOBALROOT SourcePath and DestinationPath fail closed without overwriting existing log" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "unresolvable-device-alias-fail-closed"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+		$dst = Join-Path -Path $destDir -ChildPath "target.as"
+		$existingLog = Join-Path -Path $caseDir -ChildPath "src.as"
+		$sentinelText = "// preexisting local file bytes that must never be overwritten by an ERROR log`r`nstring GetVersion() { return `"existing`"; }`r`n"
+		$cases = @(
+			@{ Name = "Source Volume GUID"; Source = '\\?\Volume{00000000-0000-0000-0000-000000000000}\src.as'; Destination = $dst },
+			@{ Name = "Source GLOBALROOT"; Source = '\\?\GLOBALROOT\Device\HarddiskVolume1\src.as'; Destination = $dst },
+			@{ Name = "Destination Volume GUID"; Source = $sampleSource; Destination = '\\?\Volume{00000000-0000-0000-0000-000000000000}\src.as' },
+			@{ Name = "Destination GLOBALROOT"; Source = $sampleSource; Destination = '\\.\GLOBALROOT\Device\HarddiskVolume1\src.as' }
+		)
+		foreach ($c in $cases) {
+			[System.IO.File]::WriteAllText($existingLog, $sentinelText, (New-Object System.Text.UTF8Encoding($false)))
+			$beforeBytes = [System.IO.File]::ReadAllBytes($existingLog)
+			$beforeHash = Get-Sha256 -Path $existingLog
+
+			$res = Invoke-ScriptFile -ScriptPath $script:InstallScript -ScriptArgs @("-SourcePath", $c.Source, "-DestinationPath", $c.Destination, "-LogPath", $existingLog) -WorkingDirectory $caseDir
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for $($c.Name)"
+			Assert-True (Test-Path -LiteralPath $existingLog -PathType Leaf) "Existing log must still exist for $($c.Name)"
+			$afterBytes = [System.IO.File]::ReadAllBytes($existingLog)
+			Assert-Equal $beforeHash (Get-Sha256 -Path $existingLog) "Existing log SHA-256 must remain unchanged for $($c.Name)"
+			Assert-Equal $beforeBytes.Length $afterBytes.Length "Existing log byte length must remain unchanged for $($c.Name)"
+			for ($i = 0; $i -lt $beforeBytes.Length; $i++) {
+				if ($beforeBytes[$i] -ne $afterBytes[$i]) {
+					throw "Existing log byte mismatch at offset $i for $($c.Name)"
+				}
+			}
+			$afterText = [System.IO.File]::ReadAllText($existingLog)
+			Assert-True (-not $afterText.Contains("ERROR")) "Existing log must not be overwritten with an ERROR log for $($c.Name)"
+		}
+		Assert-True (-not (Test-Path -LiteralPath $dst -PathType Leaf)) "Valid destination must not be created for unresolvable device aliases"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
+		Assert-NoTempFilesInDir -DirectoryPath $caseDir
+	}
+
+	Invoke-Test "Install: upgrade rollback over ReadOnly destination restores bytes, SHA-256, and ReadOnly attribute" {
+		$caseDir = Join-Path -Path $instBase -ChildPath "rollback-readonly-attr"
+		$destDir = Join-Path -Path $caseDir -ChildPath "dest"
+		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
+
+		$sandboxScript = Join-Path -Path $caseDir -ChildPath "install_lmstudio_translator.sandbox.ps1"
+		$scriptText = [System.IO.File]::ReadAllText($script:InstallScript)
+		$needle = '$installedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestinationPath).Hash'
+		$occurrences = ([regex]::Matches($scriptText, [regex]::Escape($needle))).Count
+		Assert-Equal 2 $occurrences "Expected exactly 2 post-install hash checks in install_lmstudio_translator.ps1"
+		$injectedText = $scriptText.Replace($needle, '$installedHash = ("0" * 64)')
+		[System.IO.File]::WriteAllText($sandboxScript, $injectedText, (New-Object System.Text.UTF8Encoding($false)))
+
+		$destPath = Join-Path -Path $destDir -ChildPath "SubtitleTranslate - LM Studio.as"
+		$logPath = Join-Path -Path $caseDir -ChildPath "rollback-readonly.log"
+		[System.IO.File]::WriteAllText($destPath, "// previous ReadOnly plugin bytes before injected post-install failure`r`n")
+		$origBytes = [System.IO.File]::ReadAllBytes($destPath)
+		$origHash = Get-Sha256 -Path $destPath
+		[System.IO.File]::SetAttributes($destPath, [System.IO.FileAttributes]::ReadOnly)
+		$origAttrs = [System.IO.File]::GetAttributes($destPath)
+		Assert-True (($origAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) "Test setup requires ReadOnly destination"
+
+		$res = Invoke-ScriptFile -ScriptPath $sandboxScript -ScriptArgs @("-SourcePath", $sampleSource, "-DestinationPath", $destPath, "-LogPath", $logPath)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit on simulated post-install failure over ReadOnly destination"
+		$unwrapped = $res.Combined -replace '\r?\n', ''
+		Assert-True ($unwrapped -match "Post-install SHA-256 verification failed") "Expected post-install hash mismatch error. Output: $($res.Combined)"
+		Assert-True ($unwrapped -match "previous state was restored") "Expected rollback confirmation message. Output: $($res.Combined)"
+		Assert-True (Test-Path -LiteralPath $destPath -PathType Leaf) "Restored destination file must exist"
+		Assert-Equal $origHash (Get-Sha256 -Path $destPath) "Rollback must restore original destination SHA-256"
+		$restoredBytes = [System.IO.File]::ReadAllBytes($destPath)
+		Assert-Equal $origBytes.Length $restoredBytes.Length "Rollback must restore original destination byte length"
+		for ($i = 0; $i -lt $origBytes.Length; $i++) {
+			if ($origBytes[$i] -ne $restoredBytes[$i]) {
+				throw "Rollback byte mismatch at offset $i"
+			}
+		}
+		$restoredAttrs = [System.IO.File]::GetAttributes($destPath)
+		Assert-True (($restoredAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) "Rollback must restore original ReadOnly attribute (actual attributes: $restoredAttrs)"
+		Assert-Equal $origAttrs $restoredAttrs "Rollback must restore exact original destination attributes"
+		Assert-NoTempFilesInDir -DirectoryPath $destDir
 	}
 
 	Invoke-Test "Install: expanded Windows reserved device names (CONIN$, CONOUT$, COM-superscript-1, NUL .as) rejected" {

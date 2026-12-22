@@ -832,10 +832,13 @@ class ASString:
         self._buf[:] = self._buf.strip(target)
         return ASString(self._buf)
 
-    def replace(self, old: "ASString", new: "ASString") -> None:
+    def replace(self, old: "ASString", new: "ASString") -> int:
         if len(old._buf) == 0:
-            return
-        self._buf[:] = self._buf.replace(old._buf, new._buf)
+            return 0
+        count = self._buf.count(old._buf)
+        if count > 0:
+            self._buf[:] = self._buf.replace(old._buf, new._buf)
+        return count
 
     def Right(self, count: int) -> "ASString":
         if count <= 0:
@@ -939,12 +942,14 @@ class ASIntArray:
 
 _INT32_MIN = -2147483648
 _INT32_MAX = 2147483647
+_UINT32_MAX = 4294967295
 _INT64_MIN = -9223372036854775808
 _INT64_MAX = 9223372036854775807
+_UINT64_MAX = 18446744073709551615
 
 
 class JsonValue:
-    """PotPlayer AngelScript JsonValue wrapper."""
+    """PotPlayer AngelScript JsonValue wrapper (aligned with live jsoncpp semantics)."""
     __slots__ = ("_val",)
 
     def __init__(self, val: Any = None):
@@ -972,6 +977,13 @@ class JsonValue:
             and _INT32_MIN <= self._val <= _INT32_MAX
         )
 
+    def isUInt(self) -> bool:
+        return (
+            isinstance(self._val, int)
+            and not isinstance(self._val, bool)
+            and 0 <= self._val <= _UINT32_MAX
+        )
+
     def isInt64(self) -> bool:
         return (
             isinstance(self._val, int)
@@ -979,8 +991,27 @@ class JsonValue:
             and _INT64_MIN <= self._val <= _INT64_MAX
         )
 
+    def isUInt64(self) -> bool:
+        return (
+            isinstance(self._val, int)
+            and not isinstance(self._val, bool)
+            and 0 <= self._val <= _UINT64_MAX
+        )
+
+    def isFloat(self) -> bool:
+        return isinstance(self._val, (int, float)) and not isinstance(self._val, bool)
+
+    def isDouble(self) -> bool:
+        return isinstance(self._val, (int, float)) and not isinstance(self._val, bool)
+
+    def isNumeric(self) -> bool:
+        return isinstance(self._val, (int, float)) and not isinstance(self._val, bool)
+
     def isIntegral(self) -> bool:
         return isinstance(self._val, int) and not isinstance(self._val, bool)
+
+    def canString(self) -> bool:
+        return self._val is None or isinstance(self._val, (str, bool, int, float))
 
     def asString(self) -> ASString:
         if isinstance(self._val, str):
@@ -998,12 +1029,36 @@ class JsonValue:
             return self._val
         return 0
 
+    def asUInt(self) -> int:
+        if isinstance(self._val, int) and not isinstance(self._val, bool):
+            if not (0 <= self._val <= _UINT32_MAX):
+                raise OverflowError(f"JsonValue.asUInt() out of uint32 range: {self._val}")
+            return self._val
+        return 0
+
     def asInt64(self) -> int:
         if isinstance(self._val, int) and not isinstance(self._val, bool):
             if not (_INT64_MIN <= self._val <= _INT64_MAX):
                 raise OverflowError(f"JsonValue.asInt64() out of 64-bit range: {self._val}")
             return self._val
         return 0
+
+    def asUInt64(self) -> int:
+        if isinstance(self._val, int) and not isinstance(self._val, bool):
+            if not (0 <= self._val <= _UINT64_MAX):
+                raise OverflowError(f"JsonValue.asUInt64() out of uint64 range: {self._val}")
+            return self._val
+        return 0
+
+    def asFloat(self) -> float:
+        if isinstance(self._val, (int, float)) and not isinstance(self._val, bool):
+            return float(self._val)
+        return 0.0
+
+    def asDouble(self) -> float:
+        if isinstance(self._val, (int, float)) and not isinstance(self._val, bool):
+            return float(self._val)
+        return 0.0
 
     def asBool(self) -> bool:
         return bool(self._val)
@@ -1059,6 +1114,25 @@ class JsonReader:
 
 def _format_int(val: int) -> ASString:
     return ASString(str(int(val)).encode("ascii"))
+
+
+def _as_format_uint(val: int, options: "ASString | str" = "", width: int = 0) -> ASString:
+    opts = options.to_str() if isinstance(options, ASString) else str(options)
+    uval = int(val) & _UINT64_MAX
+    if "H" in opts:
+        text = format(uval, "X")
+    elif "h" in opts:
+        text = format(uval, "x")
+    else:
+        text = str(uval)
+    w = int(width)
+    if w > len(text):
+        pad_ch = "0" if "0" in opts else " "
+        if "l" in opts:
+            text = text + (" " * (w - len(text)))
+        else:
+            text = (pad_ch * (w - len(text))) + text
+    return ASString(text.encode("ascii"))
 
 
 def _as_div(a: int | float, b: int | float) -> int | float:
@@ -1615,6 +1689,7 @@ class ASModule:
             "_as_div": _as_div,
             "_as_mod": _as_mod,
             "formatInt": _format_int,
+            "formatUInt": _as_format_uint,
             "HostIncTimeOut": self.host.HostIncTimeOut,
             "HostOpenConsole": self.host.HostOpenConsole,
             "HostUrlEncode": self.host.HostUrlEncode,
@@ -3606,21 +3681,54 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         arr.erase(1)
         assert arr.to_list() == [25]
 
-        # JsonValue int32 / int64 / bool / wrong-container safety
+        # ASString.replace returns replacement count (verified PotPlayer64.dll)
+        rep_s = s("aaa")
+        assert rep_s.replace(s("a"), s("aa")) == 3 and rep_s.to_str() == "aaaaaa"
+        assert rep_s.replace(s("z"), s("x")) == 0 and rep_s.to_str() == "aaaaaa"
+        assert rep_s.replace(s(""), s("x")) == 0 and rep_s.to_str() == "aaaaaa"
+
+        # formatUInt parity
+        assert _as_format_uint(18446744073709551615).to_str() == "18446744073709551615"
+        assert _as_format_uint(255, s("h")).to_str() == "ff"
+        assert _as_format_uint(255, s("H"), 4).to_str() == "  FF"
+        assert _as_format_uint(42, s("0"), 5).to_str() == "00042"
+        assert _as_format_uint(42, s("l"), 5).to_str() == "42   "
+
+        # JsonValue live PotPlayer64.dll (jsoncpp) semantics
+        jv_42 = JsonValue(42)
+        assert (jv_42.isInt(), jv_42.isInt64(), jv_42.isUInt(), jv_42.isUInt64(), jv_42.asString().to_str()) == (True, True, True, True, "42")
+        assert jv_42.asUInt() == 42 and jv_42.asUInt64() == 42 and jv_42.canString() is True
+        jv_m7 = JsonValue(-7)
+        assert (jv_m7.isInt(), jv_m7.isInt64(), jv_m7.isUInt(), jv_m7.isUInt64(), jv_m7.asString().to_str()) == (True, True, False, False, "-7")
+        jv_big_pos = JsonValue(9007199254740993)
+        assert (jv_big_pos.isInt(), jv_big_pos.isInt64(), jv_big_pos.isUInt(), jv_big_pos.isUInt64()) == (False, True, False, True)
+        jv_big_neg = JsonValue(-9007199254740993)
+        assert (jv_big_neg.isInt(), jv_big_neg.isInt64(), jv_big_neg.isUInt(), jv_big_neg.isUInt64()) == (False, True, False, False)
+        jv_u64 = JsonValue(18446744073709551615)
+        assert (jv_u64.isInt(), jv_u64.isInt64(), jv_u64.isUInt(), jv_u64.isUInt64(), jv_u64.asUInt64()) == (False, False, False, True, 18446744073709551615)
+        jv_flt = JsonValue(1.5)
+        assert (jv_flt.isDouble(), jv_flt.isFloat(), jv_flt.isNumeric(), jv_flt.asString().to_str(), jv_flt.asFloat(), jv_flt.asDouble()) == (True, True, True, "1.5", 1.5, 1.5)
+        assert (JsonValue(True).isBool(), JsonValue(True).asString().to_str(), JsonValue(True).canString()) == (True, "true", True)
+        assert (JsonValue(False).isBool(), JsonValue(False).asString().to_str(), JsonValue(False).canString()) == (True, "false", True)
+        assert (JsonValue(None).isNull(), JsonValue(None).asString().to_str(), JsonValue(None).canString()) == (True, "", True)
+        assert JsonValue({"a": 1}).canString() is False and JsonValue([1]).canString() is False
         assert JsonValue(True).isInt() is False
         assert JsonValue(True).isInt64() is False
+        assert JsonValue(True).isUInt() is False
+        assert JsonValue(True).isUInt64() is False
+        assert JsonValue(True).isFloat() is False
+        assert JsonValue(True).isDouble() is False
+        assert JsonValue(True).isNumeric() is False
         assert JsonValue(True).isIntegral() is False
         assert JsonValue(2147483647).isInt() is True
         assert JsonValue(-2147483648).isInt() is True
         assert JsonValue(2147483648).isInt() is False
         assert JsonValue(2147483648).isInt64() is True
+        assert JsonValue(2147483648).isUInt() is True
         assert JsonValue(2147483648).asInt64() == 2147483648
+        assert JsonValue(4294967296).isUInt() is False and JsonValue(4294967296).isUInt64() is True
         assert JsonValue("hi").asString().to_str() == "hi"
-        assert JsonValue(True).asString().to_str() == "true"
-        assert JsonValue(False).asString().to_str() == "false"
-        assert JsonValue(42).asString().to_str() == "42"
         assert JsonValue(3.5).asString().to_str() == "3.5"
-        assert JsonValue(None).asString().to_str() == ""
         assert JsonValue(None)[s("missing")].isNull() is True
         assert JsonValue(None)[0].isNull() is True
         for bad_access in (
@@ -3866,8 +3974,10 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         toks, parts, ov = ASArray(), ASArray(), Box(False)
         prot = mod.call("ProtectMarkup", s(overflow_input), toks, parts, ov).to_str()
         assert ov.v is True, f"Expected protectionOverflow=True, got {ov.v!r}"
-        assert toks.size() == 128 and parts.size() == 128, f"Expected 128 tokens, got {toks.size()}/{parts.size()}"
-        assert "<i>" not in prot and "</i>" not in prot, f"Raw tail markup leaked into protected output: {prot!r}"
+        assert toks.size() == 0 and parts.size() == 0, (
+            f"Expected cleared 0/0 tokens on overflow (R7-M4), got {toks.size()}/{parts.size()}"
+        )
+        assert prot == "", f"Expected empty string on overflow (R7-M4), got {prot!r}"
 
         # DebugMode = False: returns "", sets last_error, 0 HTTP calls, not cached
         mod.reset()
@@ -4028,6 +4138,308 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.call("Translate", s(" \t\r\n"), s("English"), s("Korean")).to_str() == ""
         assert len(mod.host.requests) == 0
 
+    def test_round7_h1_stray_closing_think_tags() -> None:
+        stray_cases = [
+            ("<think>ok</think>Hello</think> world", ("Hello", " world")),
+            ("<think>ok</think>VISIBLE</think>", ("VISIBLE",)),
+            ("<think>ok</think>DROP</thought>KEEP", ("DROP", "KEEP")),
+            ("VISIBLE_BEFORE<think>a</think>VISIBLE_MIDDLE</think>AFTER", ("VISIBLE_BEFORE", "VISIBLE_MIDDLE", "AFTER")),
+        ]
+        for raw, expected_parts in stray_cases:
+            mod.reset()
+            stripped = mod.call("StripThinkingBlocks", s(raw)).to_str()
+            for part in expected_parts:
+                assert part in stripped, f"Visible text {part!r} dropped from {raw!r}: {stripped!r}"
+            assert mod.call("HasUnclosedThinkingTag", s(raw)) is True, f"Expected unclosed=True for {raw!r}"
+
+            assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+            mod.set_val("EnableQualityRetry", False)
+            mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": raw}}]}))
+            out = mod.call("Translate", s("Source line"), s("English"), s("Korean")).to_str()
+            assert out == "", f"Stray closing tag output should be rejected for {raw!r}, got {out!r}"
+            assert mod.get("CacheKeys").size() == 0 and mod.get("CacheValues").size() == 0
+
+        mod.reset()
+        prefill1 = "reasoning\n</think>\n안녕"
+        assert mod.call("CleanTranslatedText", s(prefill1), s("Korean"), s("hi")).to_str() == "안녕"
+        assert mod.call("HasUnclosedThinkingTag", s(prefill1)) is False
+
+        prefill2 = "pre</think>Hello <think>mid</think> world"
+        assert mod.call("StripThinkingBlocks", s(prefill2)).to_str() == "Hello  world"
+        assert mod.call("HasUnclosedThinkingTag", s(prefill2)) is False
+
+    def test_round7_h2_cookie_header_redaction() -> None:
+        mod.reset()
+        cases = [
+            ('Cookie: "a=b"; sid=secret123', "Cookie: [REDACTED]"),
+            ("Cookie: 'a=b'; sid=secret123", "Cookie: [REDACTED]"),
+            ('Set-Cookie: "a=b"; sid=secret123', "Set-Cookie: [REDACTED]"),
+            ('Cookie: "a=b"; sid=secret123\nOther: ok', "Cookie: [REDACTED]\nOther: ok"),
+            ('{"cookie": "a=b; sid=secret123", "ok": 1}', '{"cookie": "[REDACTED]", "ok": 1}'),
+            ('{"error": "Cookie: \\"a=b\\"; sid=secret123"}', '{"error": "Cookie: [REDACTED]"}'),
+            ('{"error": "Authorization: Bearer \\"tok1\\"; sid=secret123"}', '{"error": "Authorization: Bearer [REDACTED]"}'),
+            ('Cookie: \\"a=b\\"; sid=secret123', 'Cookie: [REDACTED]'),
+            ('{\\"cookie\\": \\"a=b; sid=secret123\\", \\"ok\\": 1}', '{\\"cookie\\": \\"[REDACTED]\\", \\"ok\\": 1}'),
+        ]
+        for raw, expected in cases:
+            red1 = mod.call("RedactSecrets", s(raw)).to_str()
+            assert "secret123" not in red1, f"Secret leaked in {raw!r} -> {red1!r}"
+            assert red1 == expected, f"RedactSecrets({raw!r}) = {red1!r}, expected {expected!r}"
+            red2 = mod.call("RedactSecrets", s(red1)).to_str()
+            assert red2 == red1, f"Not idempotent on {raw!r}: 1st={red1!r}, 2nd={red2!r}"
+
+    def test_round7_h3_sse_quadratic_parse_guard() -> None:
+        mod.reset()
+        parse_calls = 0
+
+        class CountingJsonReader(JsonReader):
+            def parse(self, text: ASString, out_root: JsonValue) -> bool:
+                nonlocal parse_calls
+                parse_calls += 1
+                return super().parse(text, out_root)
+
+        orig_reader = mod.ns["JsonReader"]
+        mod.ns["JsonReader"] = CountingJsonReader
+        try:
+            evil_sse = "data: {\n" + ("data: " + ("a" * 80) + "\n") * 4000
+            out_content, out_err = ASString(), ASString()
+            t0 = time.perf_counter()
+            ok = mod.call("TryParseSseResponse", s(evil_sse), False, 200, out_content, out_err)
+            elapsed = time.perf_counter() - t0
+            assert ok is False, f"Incomplete SSE should return False, got {ok!r}"
+            assert parse_calls <= 2, f"Expected <= 2 JsonReader.parse calls on incomplete SSE, got {parse_calls}"
+            assert elapsed < 2.0, f"SSE quadratic guard took {elapsed:.3f}s (expected < 2.0s)"
+
+            parse_calls = 0
+            evil_sse_braces = "data: {\n" + ('data: "a": {"b": 1}\n' * 2000)
+            out_content, out_err = ASString(), ASString()
+            t1 = time.perf_counter()
+            ok_braces = mod.call("TryParseSseResponse", s(evil_sse_braces), False, 200, out_content, out_err)
+            elapsed_braces = time.perf_counter() - t1
+            assert ok_braces is False, f"Incomplete braced SSE should return False, got {ok_braces!r}"
+            assert parse_calls <= 2, f"Expected <= 2 JsonReader.parse calls on braced SSE, got {parse_calls}"
+            assert elapsed_braces < 2.0, f"Braced SSE quadratic guard took {elapsed_braces:.3f}s (expected < 2.0s)"
+
+            parse_calls = 0
+            evil_sse_bad = "data: {bad}\n" + ("data: \n" * 2000)
+            out_content, out_err = ASString(), ASString()
+            t2 = time.perf_counter()
+            ok_bad = mod.call("TryParseSseResponse", s(evil_sse_bad), False, 200, out_content, out_err)
+            elapsed_bad = time.perf_counter() - t2
+            assert ok_bad is False, f"Malformed SSE should return False, got {ok_bad!r}"
+            assert parse_calls <= 2, f"Expected <= 2 JsonReader.parse calls on malformed SSE, got {parse_calls}"
+            assert elapsed_bad < 2.0, f"Malformed SSE quadratic guard took {elapsed_bad:.3f}s (expected < 2.0s)"
+        finally:
+            mod.ns["JsonReader"] = orig_reader
+
+        # Multi-line JSON containing '}' inside a string literal
+        out_content, out_err = ASString(), ASString()
+        sse_brace_valid = (
+            'data: {"choices":[{"delta":{"content":"brace } ok",\n'
+            'data: "role":"assistant"},"finish_reason":"stop"}]}\n'
+            "data: [DONE]\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_brace_valid), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "brace } ok" and out_err.to_str() == ""
+
+        # Unseparated single-line SSE JSON chunks
+        out_content, out_err = ASString(), ASString()
+        sse_single_unsep = (
+            'data: {"choices":[{"delta":{"content":"A"}}]}\n'
+            'data: {"choices":[{"delta":{"content":"B"},"finish_reason":"stop"}]}\n'
+            "data: [DONE]\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_single_unsep), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "AB" and out_err.to_str() == ""
+
+        # Unseparated multi-line SSE JSON chunks
+        sse_multi_unsep = (
+            'data: {"choices":[\n'
+            'data:   {"delta":{"content":"M"}}\n'
+            "data: ]}\n"
+            'data: {"choices":[{"delta":{"content":"L"},"finish_reason":"stop"}]}\n'
+            "data: [DONE]\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_multi_unsep), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "ML" and out_err.to_str() == ""
+
+        # Unseparated event: error after delta chunk
+        sse_err_unsep = (
+            'data: {"choices":[{"delta":{"content":"partial"}}]}\n'
+            "event: error\n"
+            "data: upstream failure\n"
+        )
+        assert mod.call("TryParseSseResponse", s(sse_err_unsep), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "" and "upstream failure" in out_err.to_str()
+
+        # [DONE]-only SSE
+        assert mod.call("TryParseSseResponse", s("data: [DONE]\n"), False, 200, out_content, out_err) is True
+        assert out_content.to_str() == "" and out_err.to_str() == "No translation content in response."
+
+    def test_round7_m1_unicode_punct_currency_math_fps() -> None:
+        chars_3byte = [
+            "（", "）", "【", "】", "「", "」", "『", "』", "《", "》", "。", "、",
+            "„", "‚", "‹", "›", "−", "≥", "≤", "≈", "€", "…", "•",
+        ]
+        chars_2byte = ["×", "÷", "£", "¥"]
+        assert len(chars_3byte) == 23 and len(chars_2byte) == 4
+
+        for ch in chars_3byte + chars_2byte:
+            mod.reset()
+            sample_left = f"{ch}%200"
+            sample_right = f"a.%20{ch}"
+            sample_pair = f"{ch}%20{ch}"
+            assert mod.call("IsLikelyUrlEncodedOutput", s(sample_left), s(f"{ch}200")) is False, f"Left FP for {ch!r}"
+            assert mod.call("IsLikelyUrlEncodedOutput", s(sample_right), s(f"a.{ch}")) is False, f"Right FP for {ch!r}"
+            assert mod.call("IsLikelyUrlEncodedOutput", s(sample_pair), s(f"{ch}20%{ch}")) is False, f"Pair FP for {ch!r}"
+
+            assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+            mod.set_val("EnableQualityRetry", True)
+            mod.set_val("MaxQualityRetries", 1)
+            mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": sample_left}}]}))
+            mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "RETRY_CALLED"}}]}))
+            out = mod.call("Translate", s(f"{ch}200"), s("English"), s("Turkish")).to_str()
+            assert out == sample_left and len(mod.host.requests) == 1, (
+                f"Translate corrupted FP {ch!r}: out={out!r}, calls={len(mod.host.requests)}"
+            )
+
+    def test_round7_m2_delimiter_redaction_boundaries() -> None:
+        mod.reset()
+        cases = [
+            ("Invalid key `sk-proj-1234567890abcdef`", "sk-proj-1234567890abcdef", "Invalid key `[REDACTED]`"),
+            ("Header `Bearer my-secret-token-12345` failed", "my-secret-token-12345", "Header `Bearer [REDACTED]` failed"),
+            # Note: IsSecretDelimiter stops at '>' (does not include '<'), so '</k>' trailing tag is consumed up to '>'.
+            ("<k>sk-proj-mysecret123</k>", "sk-proj-mysecret123", "<k>[REDACTED]>"),
+            ("err|sk-proj-mysecret123", "sk-proj-mysecret123", "err|[REDACTED]"),
+            ("err@sk-proj-mysecret123", "sk-proj-mysecret123", "err@[REDACTED]"),
+            ("~sk-proj-mysecret123", "sk-proj-mysecret123", "~[REDACTED]"),
+        ]
+        for raw, secret, expected in cases:
+            red1 = mod.call("RedactSecrets", s(raw)).to_str()
+            assert secret not in red1, f"Secret leaked in {raw!r} -> {red1!r}"
+            assert red1 == expected, f"RedactSecrets({raw!r}) = {red1!r}, expected {expected!r}"
+            red2 = mod.call("RedactSecrets", s(red1)).to_str()
+            assert red2 == red1, f"Not idempotent on {raw!r}: 1st={red1!r}, 2nd={red2!r}"
+
+    def test_round7_m3_bridged_percent20_tokens_and_colons() -> None:
+        mod.reset()
+        tp_cases = [
+            ("Hello__POT_TAG_A__.__POT_TAG_B__%20world", "Hello<i>.</i> world"),
+            ("__POT_TAG_A__Hello__POT_TAG_B__.__POT_TAG_C__%20world", "<i>Hello</i><b>.</b> world"),
+            ("Title:%20hello", "Title: hello"),
+            ("Hello;%20world", "Hello; world"),
+        ]
+        for model_out, orig in tp_cases:
+            assert mod.call("IsLikelyUrlEncodedOutput", s(model_out), s(orig)) is True, (
+                f"Expected bridged %20 TP for {model_out!r}"
+            )
+        fp_cases = [
+            ("Title: %20", "Title: 20%"),
+            ("__POT_TAG_A__.__POT_TAG_B__%20world", "<i>.</i> 20% world"),
+            ("Oran: %20 artış", "Rate: 20% increase"),
+            ("Oran:%20 artış", "Rate: 20% increase"),
+            ("%10; %20 artış", "10%; 20% increase"),
+        ]
+        for model_out, orig in fp_cases:
+            assert mod.call("IsLikelyUrlEncodedOutput", s(model_out), s(orig)) is False, (
+                f"Expected False for {model_out!r}"
+            )
+
+    def test_round7_m4_hardening_regressions() -> None:
+        def parse_jv(obj: Any) -> JsonValue:
+            jv = JsonValue()
+            assert JsonReader().parse(s(json.dumps(obj)), jv)
+            return jv
+
+        # Crossed HTML LIFO rejection vs valid reordering
+        mod.reset()
+        toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__"), s("__POT_TAG_D__")])
+        parts = ASArray([s("<b>"), s("<i>"), s("</i>"), s("</b>")])
+        crossed = s("__POT_TAG_A____POT_TAG_B__Hello__POT_TAG_D____POT_TAG_C__")
+        assert mod.call("HasInvalidProtectedTokens", crossed, toks, parts) is True
+        valid_nested = s("__POT_TAG_A____POT_TAG_B__Hello__POT_TAG_C____POT_TAG_D__")
+        assert mod.call("HasInvalidProtectedTokens", valid_nested, toks, parts) is False
+
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.set_val("EnableQualityRetry", False)
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "__POT_TAG_A____POT_TAG_B__안녕__POT_TAG_D____POT_TAG_C__"}}]}))
+        assert mod.call("Translate", s("<b><i>Hello</i></b>"), s("English"), s("Korean")).to_str() == ""
+        assert mod.get("CacheKeys").size() == 0
+
+        # Valid reordering still allowed
+        mod.reset()
+        reorder_toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__"), s("__POT_TAG_D__")])
+        reorder_parts = ASArray([s("<i>"), s("</i>"), s("<b>"), s("</b>")])
+        reordered = s("__POT_TAG_C__B__POT_TAG_D__ __POT_TAG_A__A__POT_TAG_B__")
+        assert mod.call("HasInvalidProtectedTokens", reordered, reorder_toks, reorder_parts) is False
+
+        # uint64 error code + nested error.detail + choices:[null]
+        assert mod.call("ExtractErrorObjectMessage", parse_jv({"code": 18446744073709551615})).to_str() == "18446744073709551615"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"code": 18446744073709551615}})).to_str() == "18446744073709551615"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"detail": [{"msg": "field required"}]}})).to_str() == "field required"
+        assert mod.call("getErrorMessage", parse_jv({"error": {"detail": {"message": "nested"}}})).to_str() == "nested"
+        assert mod.call("getErrorMessage", parse_jv({"choices": [None], "message": "server exploded"})).to_str() == "server exploded"
+
+        # findContentDepth skips redacted_thinking & summary_text
+        assert mod.call(
+            "findContent",
+            parse_jv({
+                "redacted_thinking": {"content": "secret-rt"},
+                "summary_text": {"content": "secret-st"},
+                "hidden_obj": {"type": "redacted_thinking", "content": "secret-type-rt"},
+                "data": {"content": "visible-content"},
+            }),
+        ).to_str() == "visible-content"
+
+        # SendTranslationRequest rejects /../, /./, //, and trailing /.., /.
+        header = mod.call("BuildSendHeader")
+        for bad_url in (
+            "http://localhost:1234/a/../b/",
+            "http://localhost:1234/a/./b/",
+            "http://localhost:1234/a//b/",
+            "http://localhost:1234/a/..",
+            "http://localhost:1234/a/.",
+        ):
+            mod.host.reset()
+            res = mod.call("SendTranslationRequest", s(bad_url), header, s("sys"), s("hi")).to_str()
+            assert res == "" and "Server URL is invalid" in mod.get("last_error").to_str(), (
+                f"Expected URL rejection for {bad_url!r}, got {res!r} / {mod.get('last_error').to_str()!r}"
+            )
+            assert len(mod.host.requests) == 0
+
+        # NormalizeBrTags handles <br   />, <br\t/>, mixed case
+        assert mod.call("NormalizeBrTags", s("a<br   />b<br\t/>c<BR \t / \t >d")).to_str() == "a\nb\nc\nd"
+        assert mod.call("NormalizeBrTags", s("keep <brx> text")).to_str() == "keep <brx> text"
+
+        # last_error cleared on cache hit and non-translatable passthrough
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://localhost:1234"), s("")).to_str() == "200 ok"
+        mod.host.queue_response(200, json.dumps({"choices": [{"message": {"content": "캐시응답"}}]}))
+        assert mod.call("Translate", s("Hello cache"), s("English"), s("Korean")).to_str() == "캐시응답"
+        mod.set_str("last_error", "stale error before cache hit")
+        assert mod.call("Translate", s("Hello cache"), s("English"), s("Korean")).to_str() == "캐시응답"
+        assert mod.get("last_error").to_str() == "", f"Expected last_error cleared on cache hit, got {mod.get('last_error').to_str()!r}"
+
+        mod.set_str("last_error", "stale error before passthrough")
+        assert mod.call("Translate", s("<i>{\\an8}</i>"), s("English"), s("Korean")).to_str() == "<i>{\\an8}</i>"
+        assert mod.get("last_error").to_str() == "", f"Expected last_error cleared on passthrough, got {mod.get('last_error').to_str()!r}"
+
+        # Code-fence ISO casing: dstLang-matched uppercase strips, mismatched English uppercase stays
+        fence_no = "```NO\nHello\n```"
+        fence_it = "```IT\nHello\n```"
+        assert mod.call("StripMarkdownCodeFence", s(fence_no), s("English")).to_str() == "NO\nHello"
+        assert mod.call("StripMarkdownCodeFence", s(fence_it), s("English")).to_str() == "IT\nHello"
+        assert mod.call("StripMarkdownCodeFence", s("```HI\nThere\n```"), s("English")).to_str() == "HI\nThere"
+        assert mod.call("StripMarkdownCodeFence", s("```HE\nLeft\n```"), s("English")).to_str() == "HE\nLeft"
+        assert mod.call("StripMarkdownCodeFence", s("```it\nHello\n```"), s("English")).to_str() == "Hello"
+        assert mod.call("StripMarkdownCodeFence", s("```KO\n안녕\n```"), s("Korean")).to_str() == "안녕"
+        assert mod.call("StripMarkdownCodeFence", s("```IT\nCiao\n```"), s("Italian")).to_str() == "Ciao"
+
+        # Split-cue leading stray closing tag is preserved
+        split_toks = ASArray([s("__POT_TAG_A__"), s("__POT_TAG_B__"), s("__POT_TAG_C__")])
+        split_parts = ASArray([s("</i>"), s("<i>"), s("</i>")])
+        assert mod.call("HasInvalidProtectedTokens", s("__POT_TAG_A__ __POT_TAG_B__Hello__POT_TAG_C__"), split_toks, split_parts) is False
+
     def test_round7_crossed_markup_and_extended_url_escapes() -> None:
         mod.reset()
         # Crossed HTML pairs must be rejected even when every token appears exactly once.
@@ -4091,10 +4503,8 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.call("IsLikelyUrlEncodedOutput", s(url_text), s(url_text)) is False
         assert mod.call("CleanTranslatedText", s(url_text), s("English"), s(url_text)).to_str() == url_text
 
-        # Case-insensitive code-fence language tag (e.g. ```KO) is stripped cleanly.
+        # Case-insensitive code-fence language tag matching dstLang (e.g. ```KO with Korean) is stripped cleanly.
         assert mod.call("StripMarkdownCodeFence", s("```KO\n안녕\n```"), s("Korean")).to_str() == "안녕"
-
-    runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
 
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
@@ -4118,6 +4528,14 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("Round 6 M2 nested <think>/<thought> depth tracking & prefill", test_round6_nested_thinking_blocks)
     runner.check("Round 6 M3 direct ServerLogout() clears state & cache", test_round6_server_logout_clears_cache)
     runner.check("Round 6 D1 TrimWhitespace & PotPlayer64.dll ASString.Trim() quirk", test_round6_trim_whitespace_and_asstring_trim)
+    runner.check("Round 7 H1 stray closing </think>/</thought> & prefill", test_round7_h1_stray_closing_think_tags)
+    runner.check("Round 7 H2 quoted Cookie/Set-Cookie & JSON cookie redaction", test_round7_h2_cookie_header_redaction)
+    runner.check("Round 7 H3 SSE quadratic parse guard & unseparated chunks", test_round7_h3_sse_quadratic_parse_guard)
+    runner.check("Round 7 M1 23 3-byte & 4 2-byte Unicode punct/currency/math FPs", test_round7_m1_unicode_punct_currency_math_fps)
+    runner.check("Round 7 M2 backtick/angle/pipe/at/tilde redaction boundaries", test_round7_m2_delimiter_redaction_boundaries)
+    runner.check("Round 7 M3 bridged %20 across tokens & colons/semicolons", test_round7_m3_bridged_percent20_tokens_and_colons)
+    runner.check("Round 7 M4 LIFO HTML, uint64 errors, nested detail, URL segments, br tags, last_error, fences", test_round7_m4_hardening_regressions)
+    runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 
