@@ -1702,7 +1702,7 @@ Write-Output ('MOCKDRIVEUNC|' + $mockDriveUncResult)
 		[System.IO.Directory]::CreateDirectory($destDir) | Out-Null
 		$dst = Join-Path -Path $destDir -ChildPath "target.as"
 		$existingLog = Join-Path -Path $caseDir -ChildPath "src.as"
-		$sentinelText = "// preexisting local file bytes that must never be overwritten by an ERROR log`r`nstring GetVersion() { return `"existing`"; }`r`n"
+		$sentinelText = "// preexisting local file bytes that must never be overwritten by a failure log`r`nstring GetVersion() { return `"existing`"; }`r`n"
 		$cases = @(
 			@{ Name = "Source Volume GUID"; Source = '\\?\Volume{00000000-0000-0000-0000-000000000000}\src.as'; Destination = $dst },
 			@{ Name = "Source GLOBALROOT"; Source = '\\?\GLOBALROOT\Device\HarddiskVolume1\src.as'; Destination = $dst },
