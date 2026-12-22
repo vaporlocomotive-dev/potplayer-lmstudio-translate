@@ -148,7 +148,7 @@ int MaxCacheItems = 256;
 dist\potplayer-lmstudio-translate.zip
 ```
 
-zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개)와 대소문자 구분 파일명을 검증합니다. 또한 `-OutputDir`은 설치 스크립트와 동일한 경로 안전 검사(UNC/네트워크 경로, 리파스 포인트, 동일 파일 충돌 거부 포함)로 검증합니다. 포함되는 파일은 다음과 같습니다.
+zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개), 대소문자 구분 파일명, 모든 항목의 SHA-256 다이제스트를 검증합니다. 또한 `-OutputDir`은 설치 스크립트와 동일한 경로 안전 검사(UNC/네트워크 경로, 리파스 포인트, 동일 파일 충돌 거부 포함)로 검증하며, `Hidden`/`System` 원본 파일 패키징을 거부합니다. 포함되는 파일은 다음과 같습니다.
 
 - `SubtitleTranslate - LM Studio.as`
 - `install_lmstudio_translator.ps1`

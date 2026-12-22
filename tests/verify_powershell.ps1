@@ -520,6 +520,55 @@ try {
 		Assert-NoTempFilesInDir -DirectoryPath $outDir
 	}
 
+	Invoke-Test "Build: Hidden source file rejected before archive creation" {
+		$sandboxDir = Join-Path -Path $buildBase -ChildPath "hidden-source-sandbox"
+		$outDir = Join-Path -Path $buildBase -ChildPath "hidden-source-out"
+		[System.IO.Directory]::CreateDirectory($sandboxDir) | Out-Null
+		foreach ($rel in @("build_release.ps1", "SubtitleTranslate - LM Studio.as", "install_lmstudio_translator.ps1", "README.md", "README.ko.md", "LICENSE")) {
+			Copy-Item -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath $rel) -Destination (Join-Path -Path $sandboxDir -ChildPath $rel)
+		}
+		$hiddenLicense = Join-Path -Path $sandboxDir -ChildPath "LICENSE"
+		[System.IO.File]::SetAttributes($hiddenLicense, [System.IO.FileAttributes]::Hidden)
+
+		$sandboxBuildScript = Join-Path -Path $sandboxDir -ChildPath "build_release.ps1"
+		$res = Invoke-ScriptFile -ScriptPath $sandboxBuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when packaging a Hidden source file"
+		$unwrapped = $res.Combined -replace '\r?\n', ''
+		Assert-True ($unwrapped -match "Refusing to package Hidden or System source file") "Expected Hidden source rejection message. Output: $($res.Combined)"
+		Assert-True (-not (Test-Path -LiteralPath (Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip") -PathType Leaf)) "No archive must be created when a source file is Hidden"
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
+	Invoke-Test "Build: sandboxed archive hash mismatch fails safely and preserves existing ZIP" {
+		$sandboxDir = Join-Path -Path $buildBase -ChildPath "hash-mismatch-sandbox"
+		$outDir = Join-Path -Path $buildBase -ChildPath "hash-mismatch-out"
+		[System.IO.Directory]::CreateDirectory($sandboxDir) | Out-Null
+		[System.IO.Directory]::CreateDirectory($outDir) | Out-Null
+		foreach ($rel in @("SubtitleTranslate - LM Studio.as", "install_lmstudio_translator.ps1", "README.md", "README.ko.md", "LICENSE")) {
+			Copy-Item -LiteralPath (Join-Path -Path $script:RepoRoot -ChildPath $rel) -Destination (Join-Path -Path $sandboxDir -ChildPath $rel)
+		}
+		$scriptText = [System.IO.File]::ReadAllText($script:BuildScript)
+		$needle = '$entryHash = [System.BitConverter]::ToString($verifySha256.ComputeHash($stream)).Replace("-", "")'
+		$occurrences = ([regex]::Matches($scriptText, [regex]::Escape($needle))).Count
+		Assert-Equal 1 $occurrences "Expected exactly 1 archive entry hash computation in build_release.ps1"
+		$injectedText = $scriptText.Replace($needle, '$entryHash = ("0" * 64)')
+		$sandboxBuildScript = Join-Path -Path $sandboxDir -ChildPath "build_release.ps1"
+		[System.IO.File]::WriteAllText($sandboxBuildScript, $injectedText, (New-Object System.Text.UTF8Encoding($false)))
+
+		$seedZip = Join-Path -Path (Join-Path -Path $buildBase -ChildPath "valid") -ChildPath "potplayer-lmstudio-translate.zip"
+		$existingZip = Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip"
+		Copy-Item -LiteralPath $seedZip -Destination $existingZip
+		$beforeHash = Get-Sha256 -Path $existingZip
+
+		$res = Invoke-ScriptFile -ScriptPath $sandboxBuildScript -ScriptArgs @("-OutputDir", $outDir)
+		Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit on simulated archive hash mismatch"
+		$unwrapped = $res.Combined -replace '\r?\n', ''
+		Assert-True ($unwrapped -match "Archive SHA-256 verification failed") "Expected archive hash mismatch error. Output: $($res.Combined)"
+		Assert-True (Test-Path -LiteralPath $existingZip -PathType Leaf) "Existing valid ZIP must still exist"
+		Assert-Equal $beforeHash (Get-Sha256 -Path $existingZip) "Existing valid ZIP hash must be unchanged after failed build"
+		Assert-NoTempFilesInDir -DirectoryPath $outDir
+	}
+
 	Invoke-Test "Build: valid build into bracketed literal dir out[1]" {
 		$outDir = Join-Path -Path $buildBase -ChildPath "out[1]"
 		$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)

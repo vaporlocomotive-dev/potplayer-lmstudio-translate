@@ -219,12 +219,19 @@ $files = @(
 )
 
 $expectedNames = New-Object System.Collections.Generic.List[string]
+$sourceHashes = @{}
 foreach ($file in $files) {
 	Assert-NoReparsePoint -Path $file -Name "Source file"
 	if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
 		throw "Required file not found: $file"
 	}
-	$expectedNames.Add([System.IO.Path]::GetFileName($file))
+	$sourceAttrs = [System.IO.File]::GetAttributes($file)
+	if ((($sourceAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($sourceAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+		throw "Refusing to package Hidden or System source file: $file"
+	}
+	$entryName = [System.IO.Path]::GetFileName($file)
+	$expectedNames.Add($entryName)
+	$sourceHashes[$entryName] = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
 }
 $expectedSorted = [string[]]$expectedNames.ToArray()
 [System.Array]::Sort($expectedSorted, [System.StringComparer]::Ordinal)
@@ -237,6 +244,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $tempZipPath = Join-Path -Path $OutputDir -ChildPath "$packageName.tmp-$([guid]::NewGuid().ToString('N')).zip"
 $archive = $null
 $verifyArchive = $null
+$verifySha256 = $null
 
 try {
 	$archive = [System.IO.Compression.ZipFile]::Open($tempZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -248,6 +256,7 @@ try {
 	$archive = $null
 
 	$verifyArchive = [System.IO.Compression.ZipFile]::OpenRead($tempZipPath)
+	$verifySha256 = [System.Security.Cryptography.SHA256]::Create()
 	$actualNames = [string[]]@($verifyArchive.Entries | ForEach-Object { $_.FullName })
 	if ($actualNames.Count -ne $expectedSorted.Length) {
 		throw "Archive verification failed: expected $($expectedSorted.Length) entries, found $($actualNames.Count)."
@@ -258,8 +267,26 @@ try {
 			throw "Archive verification failed: expected entry '$($expectedSorted[$i])', found '$($actualNames[$i])'."
 		}
 	}
+	foreach ($entry in $verifyArchive.Entries) {
+		$expectedHash = $sourceHashes[$entry.FullName]
+		if ([string]::IsNullOrEmpty($expectedHash)) {
+			throw "Archive verification failed: no source hash for '$($entry.FullName)'."
+		}
+		$stream = $entry.Open()
+		try {
+			$entryHash = [System.BitConverter]::ToString($verifySha256.ComputeHash($stream)).Replace("-", "")
+		}
+		finally {
+			$stream.Dispose()
+		}
+		if (-not [System.StringComparer]::OrdinalIgnoreCase.Equals($entryHash, $expectedHash)) {
+			throw "Archive SHA-256 verification failed for '$($entry.FullName)': expected $expectedHash, got $entryHash."
+		}
+	}
 	$verifyArchive.Dispose()
 	$verifyArchive = $null
+	$verifySha256.Dispose()
+	$verifySha256 = $null
 
 	if (Test-Path -LiteralPath $zipPath -PathType Container) {
 		throw "Output zip path points to an existing directory: $zipPath"
@@ -302,6 +329,12 @@ finally {
 	if ($null -ne $verifyArchive) {
 		try {
 			$verifyArchive.Dispose()
+		}
+		catch {}
+	}
+	if ($null -ne $verifySha256) {
+		try {
+			$verifySha256.Dispose()
 		}
 		catch {}
 	}

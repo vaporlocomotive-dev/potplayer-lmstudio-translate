@@ -150,7 +150,7 @@ Output:
 dist\potplayer-lmstudio-translate.zip
 ```
 
-The zip is built atomically via a temporary archive, verified for exact flat entry count and case-sensitive names, validates `-OutputDir` with the same path-safety checks as the installer (including rejecting UNC/network paths, reparse points, and same-file collisions), and includes:
+The zip is built atomically via a temporary archive, verified for exact flat entry count, case-sensitive names, and SHA-256 digests of every entry, validates `-OutputDir` with the same path-safety checks as the installer (including rejecting UNC/network paths, reparse points, and same-file collisions), refuses Hidden/System source files, and includes:
 
 - `SubtitleTranslate - LM Studio.as`
 - `install_lmstudio_translator.ps1`
