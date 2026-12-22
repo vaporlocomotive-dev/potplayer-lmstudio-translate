@@ -251,12 +251,49 @@ function Get-ComparablePath {
 	return $full
 }
 
+function Test-UnresolvableDeviceAlias {
+	param(
+		[string]$Path
+	)
+
+	if ([string]::IsNullOrWhiteSpace($Path)) {
+		return $false
+	}
+
+	$candidate = $Path.Trim()
+	$candidate = $candidate.Replace('/', '\')
+	if ($candidate -match '^(?:Microsoft\.PowerShell\.Core\\)?FileSystem::(.*)$') {
+		$candidate = $Matches[1]
+	}
+
+	while ($true) {
+		if ($candidate.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
+			$candidate.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
+			$remainder = $candidate.Substring(4)
+			if ($remainder.StartsWith('Volume{', [System.StringComparison]::OrdinalIgnoreCase) -or
+				$remainder.StartsWith('GLOBALROOT\', [System.StringComparison]::OrdinalIgnoreCase) -or
+				$remainder.Equals('GLOBALROOT', [System.StringComparison]::OrdinalIgnoreCase)) {
+				return $true
+			}
+			$candidate = $remainder
+			continue
+		}
+		break
+	}
+
+	return $false
+}
+
 function Get-BestEffortCollisionPath {
 	param(
 		[string]$Path
 	)
 
 	if ([string]::IsNullOrWhiteSpace($Path)) {
+		return ""
+	}
+
+	if (Test-UnresolvableDeviceAlias -Path $Path) {
 		return ""
 	}
 
@@ -357,6 +394,9 @@ function Get-BestEffortCollisionPath {
 				return ""
 			}
 			if (-not [string]::IsNullOrWhiteSpace($resolved)) {
+				if (Test-UnresolvableDeviceAlias -Path $resolved) {
+					return ""
+				}
 				$normalizedResolved = $resolved.Replace('/', '\')
 				while ($true) {
 					if ($normalizedResolved.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -419,7 +459,7 @@ function Get-BestEffortCollisionPath {
 		return Get-ComparablePath -Path (Remove-TrailingDirectorySeparators -Path $full)
 	}
 	catch {
-		return $candidate
+		return ""
 	}
 }
 
@@ -528,7 +568,13 @@ try {
 		throw "Log path and destination path must not refer to the same file: $LogPath"
 	}
 
-	$canWriteLog = $true
+	if (($null -ne $sourceError -and (Test-UnresolvableDeviceAlias -Path $rawSourcePath)) -or
+		($null -ne $destinationError -and (Test-UnresolvableDeviceAlias -Path $rawDestinationPath))) {
+		$canWriteLog = $false
+	}
+	else {
+		$canWriteLog = $true
+	}
 
 	if ($null -ne $sourceError) {
 		throw $sourceError
@@ -638,6 +684,9 @@ try {
 						}
 					}
 					[System.IO.File]::Copy($backupPath, $DestinationPath, $true)
+					if ($clearedReadOnly) {
+						[System.IO.File]::SetAttributes($DestinationPath, $destAttrs)
+					}
 				}
 				catch {
 					throw "Install failed: $verifyError Rollback also failed: $($_.Exception.Message)"
