@@ -1200,6 +1200,10 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			}
 
 			int sepPos = idx + keyPart.length();
+			if (idx > 0 && text.substr(idx - 1, 1) == "`" && sepPos < len && text.substr(sepPos, 1) == "`")
+			{
+				sepPos++;
+			}
 			while (sepPos < len && (text.substr(sepPos, 1) == " " || text.substr(sepPos, 1) == "\t"))
 			{
 				sepPos++;
@@ -1252,7 +1256,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		else if (valueStart < len)
 		{
 			string qch = text.substr(valueStart, 1);
-			if (qch == "\"" || qch == "'")
+			if (qch == "\"" || qch == "'" || qch == "`")
 			{
 				unquotedValueStart = valueStart;
 				openQuote = qch;
@@ -1311,7 +1315,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 							else if (valueStart < len)
 							{
 								string postSchemeQuote = text.substr(valueStart, 1);
-								if (postSchemeQuote == "\"" || postSchemeQuote == "'")
+								if (postSchemeQuote == "\"" || postSchemeQuote == "'" || postSchemeQuote == "`")
 								{
 									unquotedValueStart = valueStart;
 									openQuote = postSchemeQuote;
@@ -1502,7 +1506,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 				if ((closeQuote == "\\\"" && ch == "\"") || (closeQuote == "\\'" && ch == "'")) break;
 				if (closeQuote.length() == 1)
 				{
-					if (ch == "\\" && valueEnd + 1 < len)
+					if (closeQuote != "`" && ch == "\\" && valueEnd + 1 < len)
 					{
 						string nextCh = text.substr(valueEnd + 1, 1);
 						if (nextCh != "\r" && nextCh != "\n" && !IsControlChar(nextCh))
@@ -1522,7 +1526,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			{
 				string ch = text.substr(valueEnd, 1);
 				if (ch == "\r" || ch == "\n" || IsControlChar(ch)) break;
-				if (ch == "\\" && valueEnd + 1 < len)
+				if (openQuote != "`" && ch == "\\" && valueEnd + 1 < len)
 				{
 					string nextCh = text.substr(valueEnd + 1, 1);
 					if (nextCh != "\r" && nextCh != "\n" && !IsControlChar(nextCh))
@@ -1764,6 +1768,15 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "passwd:", true, false);
 	message = RedactAfterPrefix(message, "\"passwd\":", true, false);
 	message = RedactAfterPrefix(message, "'passwd':", true, false);
+	message = RedactAfterPrefix(message, "bearer:", true, true);
+	message = RedactAfterPrefix(message, "\"bearer\":", true, true);
+	message = RedactAfterPrefix(message, "'bearer':", true, true);
+	message = RedactAfterPrefix(message, "cookie=", true, false);
+	message = RedactAfterPrefix(message, "\"cookie\"=", true, false);
+	message = RedactAfterPrefix(message, "'cookie'=", true, false);
+	message = RedactAfterPrefix(message, "set-cookie=", true, false);
+	message = RedactAfterPrefix(message, "\"set-cookie\"=", true, false);
+	message = RedactAfterPrefix(message, "'set-cookie'=", true, false);
 	message = RedactAfterPrefix(message, "x-api-key=", true, true);
 	message = RedactAfterPrefix(message, "\"x-api-key\"=", true, true);
 	message = RedactAfterPrefix(message, "'x-api-key'=", true, true);
@@ -1806,6 +1819,9 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "passwd=", true, false);
 	message = RedactAfterPrefix(message, "\"passwd\"=", true, false);
 	message = RedactAfterPrefix(message, "'passwd'=", true, false);
+	message = RedactAfterPrefix(message, "bearer=", true, true);
+	message = RedactAfterPrefix(message, "\"bearer\"=", true, true);
+	message = RedactAfterPrefix(message, "'bearer'=", true, true);
 	message = RedactAfterPrefix(message, "bearer ", true, false);
 	message = RedactAfterPrefix(message, "bearer\t", true, false);
 	return message;

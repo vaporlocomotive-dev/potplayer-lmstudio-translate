@@ -4696,6 +4696,53 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         url_2047 = "http://example.com/" + ("a" * (2047 - len("http://example.com/")))
         assert len(mod.call("NormalizeBaseUrl", s(url_2047)).to_str()) == 2048
 
+        # R8.3: Backtick-quoted secret keys/values (PR #11 parity) + cookie=/set-cookie=/bearer:/bearer= rules.
+        r83_cases = [
+            ("api_key: `SECRETVAL123`", "api_key: `[REDACTED]`", ["SECRETVAL123"]),
+            ("api_key=`SECRETVAL123`", "api_key=`[REDACTED]`", ["SECRETVAL123"]),
+            ("token: `SECRETVAL123`", "token: `[REDACTED]`", ["SECRETVAL123"]),
+            ("token=`SECRETVAL123`", "token=`[REDACTED]`", ["SECRETVAL123"]),
+            ("password: `SECRETVAL123`", "password: `[REDACTED]`", ["SECRETVAL123"]),
+            ("secret=`SECRETVAL123`", "secret=`[REDACTED]`", ["SECRETVAL123"]),
+            ("x-api-key: `SECRETVAL123`", "x-api-key: `[REDACTED]`", ["SECRETVAL123"]),
+            ("Bearer `SECRETVAL123`", "Bearer `[REDACTED]`", ["SECRETVAL123"]),
+            ("Bearer `dXNlcjpwYXNzMTIzNA==`", "Bearer `[REDACTED]`", ["dXNlcjpwYXNzMTIzNA=="]),
+            ("Authorization: Bearer `SECRETVAL123`", "Authorization: Bearer [REDACTED]", ["SECRETVAL123"]),
+            ("Authorization: `Bearer SECRETVAL123`", "Authorization: [REDACTED]", ["SECRETVAL123"]),
+            ("`api_key`: `SECRETVAL123`", "`api_key`: `[REDACTED]`", ["SECRETVAL123"]),
+            ("`token` = `SECRETVAL123`", "`token` = `[REDACTED]`", ["SECRETVAL123"]),
+            ("`api_key`: SECRETVAL123", "`api_key`: [REDACTED]", ["SECRETVAL123"]),
+            ("`Authorization`: `Basic SECRETVAL123`", "`Authorization`: [REDACTED]", ["SECRETVAL123"]),
+            ("`Authorization`: Basic SECRETVAL123", "`Authorization`: Basic [REDACTED]", ["SECRETVAL123"]),
+            ("`Cookie`: `sid=SECRETVAL123; a=1`", "`Cookie`: [REDACTED]", ["SECRETVAL123"]),
+            ('{"err": "api_key: `SECRETVAL123`"}', '{"err": "api_key: `[REDACTED]`"}', ["SECRETVAL123"]),
+            ("api_key: `SECRETVAL123", "api_key: `[REDACTED]", ["SECRETVAL123"]),
+            ("api_key: `secret with spaces`", "api_key: `[REDACTED]`", ["secret with spaces"]),
+            ("cookie=sid_secret_123&ok=1", "cookie=[REDACTED]&ok=1", ["sid_secret_123"]),
+            ('set-cookie="sid=secret_456; Path=/"', 'set-cookie="[REDACTED]"', ["secret_456"]),
+            ("bearer: tok_yaml_789", "bearer: [REDACTED]", ["tok_yaml_789"]),
+            ('{"bearer": "tok_json_012"}', '{"bearer": "[REDACTED]"}', ["tok_json_012"]),
+            ("bearer=tok_query_345&x=1", "bearer=[REDACTED]&x=1", ["tok_query_345"]),
+            ("bearer: Bearer SECRET123", "bearer: Bearer [REDACTED]", ["SECRET123"]),
+            ("bearer=Bearer SECRET123", "bearer=Bearer [REDACTED]", ["SECRET123"]),
+            ("bearer: Basic SECRET123", "bearer: Basic [REDACTED]", ["SECRET123"]),
+            ("api_key: `foo\\` token=`SECRET2`", "api_key: `[REDACTED]` token=`[REDACTED]`", ["foo", "SECRET2"]),
+            ("api_key: `C:\\path\\` token: `SECRET2`", "api_key: `[REDACTED]` token: `[REDACTED]`", ["path", "SECRET2"]),
+        ]
+        for raw, expected, forbidden in r83_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"Not idempotent: {red!r}"
+
+        # SSE error event carrying a backtick-quoted secret must also be redacted.
+        sse_bt = "event: error\ndata: api_key: `SECRETVAL123`\n\n"
+        sse_bt_c = s("")
+        sse_bt_e = s("")
+        assert mod.call("TryParseSseResponse", s(sse_bt), False, 200, sse_bt_c, sse_bt_e) is True
+        assert sse_bt_e.to_str() == "API error: api_key: `[REDACTED]`"
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
