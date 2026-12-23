@@ -2709,10 +2709,96 @@ def run_static_checks(
         m = re.search(r"\.Trim(?:Left|Right)?\s*\(\s*\)", source_text)
         assert m is None, f"Bare .Trim() call found in .as source at offset {m.start()}: {m.group(0)!r}"
 
+    def check_no_undeclared_identifiers() -> None:
+        # Catch undeclared local variables/assignments (which Python's transpiler
+        # previously allowed silently, but PotPlayer64.dll's AngelScript compiler rejects).
+        known_globals = {g.name for g in globals_list}
+        undeclared: list[str] = []
+
+        def walk(node: Any, env: set[str], fname: str) -> None:
+            if node is None:
+                return
+            if isinstance(node, Block):
+                sub = set(env)
+                for st in node.stmts:
+                    walk(st, sub, fname)
+                return
+            if isinstance(node, VarDecl):
+                for vname, init in node.decls:
+                    walk(init, env, fname)
+                    env.add(vname)
+                return
+            if isinstance(node, IfStmt):
+                walk(node.cond, env, fname)
+                walk(node.then_branch, set(env), fname)
+                walk(node.else_branch, set(env), fname)
+                return
+            if isinstance(node, WhileStmt):
+                walk(node.cond, env, fname)
+                walk(node.body, set(env), fname)
+                return
+            if isinstance(node, ForStmt):
+                sub = set(env)
+                walk(node.init, sub, fname)
+                walk(node.cond, sub, fname)
+                walk(node.step, sub, fname)
+                walk(node.body, sub, fname)
+                return
+            if isinstance(node, ReturnStmt):
+                walk(node.expr, env, fname)
+                return
+            if isinstance(node, ExprStmt):
+                walk(node.expr, env, fname)
+                return
+            if isinstance(node, Ident):
+                if node.name not in env and node.name not in known_globals:
+                    undeclared.append(f"{fname}:L{node.line} '{node.name}'")
+                return
+            if isinstance(node, CallExpr):
+                for a in node.args:
+                    walk(a, env, fname)
+                return
+            if isinstance(node, MethodCallExpr):
+                walk(node.obj, env, fname)
+                for a in node.args:
+                    walk(a, env, fname)
+                return
+            if isinstance(node, UnaryOp):
+                walk(node.expr, env, fname)
+            elif isinstance(node, BinaryOp):
+                walk(node.left, env, fname)
+                walk(node.right, env, fname)
+            elif isinstance(node, TernaryOp):
+                walk(node.cond, env, fname)
+                walk(node.then_expr, env, fname)
+                walk(node.else_expr, env, fname)
+            elif isinstance(node, AssignOp):
+                walk(node.target, env, fname)
+                walk(node.value, env, fname)
+            elif isinstance(node, PostOp):
+                walk(node.target, env, fname)
+            elif isinstance(node, IndexExpr):
+                walk(node.obj, env, fname)
+                walk(node.index, env, fname)
+            elif isinstance(node, ArrayLit):
+                for it in node.items:
+                    walk(it, env, fname)
+
+        for g in globals_list:
+            walk(g.init_expr, set(), f"<global {g.name}>")
+        for f in funcs_list:
+            env = {p.name for p in f.params}
+            for p in f.params:
+                walk(p.default_expr, set(), f.name)
+            walk(f.body, env, f.name)
+
+        assert not undeclared, f"Undeclared identifiers ({len(undeclared)}): {'; '.join(undeclared[:8])}"
+
     runner.check("UTF-8 with BOM (EF BB BF) and valid UTF-8", check_bom_and_utf8)
     runner.check("Pure CRLF line endings (0 bare LF, 0 bare CR)", check_pure_crlf)
     runner.check("Zero forbidden APIs (.MakeLower, uint8, .resize, .removeLast)", check_forbidden_apis)
     runner.check("Zero bare .Trim() calls (PotPlayer64.dll space-only default quirk)", check_no_bare_trim)
+    runner.check("Zero undeclared local identifiers/assignments (PotPlayer64.dll compile safety)", check_no_undeclared_identifiers)
     runner.check("Lexer-aware balanced {}, (), []", check_balanced_delimiters)
     runner.check("Zero string indexing (s[i] on string variables)", check_no_string_indexing)
     runner.check("All required PotPlayer API callbacks and signatures", check_potplayer_callbacks)
@@ -4743,6 +4829,99 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         assert mod.call("TryParseSseResponse", s(sse_bt), False, 200, sse_bt_c, sse_bt_e) is True
         assert sse_bt_e.to_str() == "API error: api_key: `[REDACTED]`"
 
+    def test_round84_non_redaction_hardening():
+        # M1: DecodeCommonUrlEscapesOutsideHttpUrls must not corrupt http/https URLs when decoding surrounding text.
+        orig_url = "Visit https://example.com/a%20b?x=1%262&p=%2520 now"
+        ret_url = "Visit https://example.com/a%20b?x=1%262&p=%2520 now%20please"
+        cleaned_url = mod.call("CleanTranslatedText", s(ret_url), s("Korean"), s(orig_url)).to_str()
+        assert cleaned_url == "Visit https://example.com/a%20b?x=1%262&p=%2520 now please", (
+            f"URL was corrupted during URL-escape cleanup: {cleaned_url!r}"
+        )
+
+        # M2: Digit-adjacent %20 must not corrupt numeric/percentage output (50%20%, 50%2024),
+        # while still decoding genuine digit+word URL escapes (50%20off, 50%20__POT_TAG_A__off).
+        c_m2a = mod.call("CleanTranslatedText", s("50%20%"), s("English"), s("50％ と 20％")).to_str()
+        assert c_m2a == "50%20%", f"M2a: {c_m2a!r}"
+        c_m2b = mod.call("CleanTranslatedText", s("50%2024"), s("English"), s("50% 2000")).to_str()
+        assert c_m2b == "50%2024", f"M2b: {c_m2b!r}"
+        c_m2c = mod.call("CleanTranslatedText", s("50%20off"), s("English"), s("50% 할인")).to_str()
+        assert c_m2c == "50 off", f"M2c: {c_m2c!r}"
+        assert mod.call("IsLikelyUrlEncodedOutput", s("50%20__POT_TAG_A__off"), s("50% <i>할인</i>")) is True, "M2d"
+        assert mod.call("IsLikelyUrlEncodedOutput", s("50%20__POT_TAG_0__off"), s("50% <i>할인</i>")) is True, "M2e"
+        assert mod.call("IsLikelyUrlEncodedOutput", s("50%20__POT_TAG_A__%"), s("50% <i>20%</i>")) is False, "M2f"
+
+        # M3: HTTP 200 responses with valid choices content + top-level message/msg/detail must succeed,
+        # while HTTP 200 without choices content (or with explicit error object) still reports API error.
+        mod.reset()
+        mod.call("ServerLogin", s("http://127.0.0.1:1234"), s("model=test-m"))
+        ok_with_msg = '{"choices":[{"message":{"content":"안녕하세요"},"finish_reason":"stop"}],"message":"ok"}'
+        mod.host.queue_response(200, ok_with_msg)
+        r_m3a = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hello")).to_str()
+        assert r_m3a == "안녕하세요", f"M3a: {r_m3a!r} err={mod.get('last_error').to_str()!r}"
+
+        ok_with_detail = '{"choices":[{"message":{"content":"반갑습니다"},"finish_reason":"stop"}],"detail":"deprecated"}'
+        mod.host.queue_response(200, ok_with_detail)
+        r_m3b = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Nice to meet you")).to_str()
+        assert r_m3b == "반갑습니다", f"M3b: {r_m3b!r} err={mod.get('last_error').to_str()!r}"
+
+        err_no_choices = '{"detail":"Model not loaded"}'
+        mod.host.queue_response(200, err_no_choices)
+        r_m3c = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hi")).to_str()
+        assert r_m3c == "", f"M3c: {r_m3c!r}"
+        assert mod.get("last_error").to_str() == "API error: Model not loaded", f"M3c err={mod.get('last_error').to_str()!r}"
+
+        err_ws_choice = '{"choices":[{"message":{"content":"   "}}],"detail":"blank output"}'
+        mod.host.queue_response(200, err_ws_choice)
+        r_m3c2 = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hi")).to_str()
+        assert r_m3c2 == "", f"M3c2: {r_m3c2!r}"
+        assert mod.get("last_error").to_str() == "API error: blank output", f"M3c2 err={mod.get('last_error').to_str()!r}"
+
+        err_explicit = '{"choices":[{"message":{"content":"ignored"}}],"error":{"message":"quota exceeded"}}'
+        mod.host.queue_response(200, err_explicit)
+        r_m3d = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hi")).to_str()
+        assert r_m3d == "", f"M3d: {r_m3d!r}"
+        assert mod.get("last_error").to_str() == "API error: quota exceeded", f"M3d err={mod.get('last_error').to_str()!r}"
+
+        sse_ok_msg = (
+            'data: {"choices":[{"delta":{"role":"assistant"}}],"message":"ok"}\n\n'
+            'data: {"choices":[{"delta":{"content":"안녕"}}],"message":"ok"}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"message":"ok"}\n\n'
+            'data: [DONE]\n\n'
+        )
+        sse_c = s("")
+        sse_e = s("")
+        assert mod.call("TryParseSseResponse", s(sse_ok_msg), False, 200, sse_c, sse_e) is True, "M3e parse"
+        assert sse_c.to_str() == "안녕" and sse_e.to_str() == "", f"M3e: c={sse_c.to_str()!r} e={sse_e.to_str()!r}"
+
+        sse_err_empty_choices = 'data: {"choices":[],"detail":"stream aborted"}\n\n'
+        sse_c2 = s("")
+        sse_e2 = s("")
+        assert mod.call("TryParseSseResponse", s(sse_err_empty_choices), False, 200, sse_c2, sse_e2) is True, "M3f parse"
+        assert sse_c2.to_str() == "" and sse_e2.to_str() == "API error: stream aborted", f"M3f: c={sse_c2.to_str()!r} e={sse_e2.to_str()!r}"
+
+        # M4: GetOptionValue & ServerLogin use last-match-wins for duplicate option keys.
+        assert mod.call("GetOptionValue", s("key=;key=sk-real"), s("key")).to_str() == "sk-real", "M4a"
+        assert mod.call("GetOptionValue", s("model=old;model=new"), s("model")).to_str() == "new", "M4b"
+        assert mod.call("GetOptionValue", s("key=sk-old;key="), s("key")).to_str() == "", "M4c"
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://127.0.0.1:1234"), s("key=;key=sk-real;model=old;model=new")).to_str() == "200 ok", "M4d"
+        assert mod.get("api_key").to_str() == "sk-real", "M4e"
+        assert mod.get("runtime_model").to_str() == "new", "M4f"
+
+        # M5: HasInstructionalWrapper allows literal triple backticks that already exist in originalText,
+        # while still rejecting added code-fence wrappers.
+        assert mod.call("HasInstructionalWrapper", s("여기서 ```ls```를 사용하세요"), s("Korean"), s("Use ```ls``` here")) is False, "M5a"
+        assert mod.call("HasInstructionalWrapper", s("```\n여기서 ls를 사용하세요\n```"), s("Korean"), s("Use ls here")) is True, "M5b"
+
+        # M6: FindHereIsWrapperEnd must not strip "Here is the translator's note: Hurry!" under English safeguard,
+        # while still stripping "Here is the translation: Hurry!" and "Here is the translated text: Hurry!".
+        c_m6a = mod.call("CleanTranslatedText", s("Here is the translator's note: Hurry!"), s("English"), s("翻訳者のメモ: 急いで！")).to_str()
+        assert c_m6a == "Here is the translator's note: Hurry!", f"M6a: {c_m6a!r}"
+        c_m6b = mod.call("CleanTranslatedText", s("Here is the translation: Hurry!"), s("English"), s("急いで！")).to_str()
+        assert c_m6b == "Hurry!", f"M6b: {c_m6b!r}"
+        c_m6c = mod.call("CleanTranslatedText", s("Here is the translated text: Hurry!"), s("English"), s("急いで！")).to_str()
+        assert c_m6c == "Hurry!", f"M6c: {c_m6c!r}"
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
@@ -4774,6 +4953,7 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("Round 7 M4 LIFO HTML, uint64 errors, nested detail, URL segments, br tags, last_error, fences", test_round7_m4_hardening_regressions)
     runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
     runner.check("Round 8 redaction (preserveAuthScheme, unclosed escapes, backslash-NL) & SSE O(N) track", test_round8_redaction_and_sse_hardening)
+    runner.check("Round 8.4 non-redaction hardening (URL decode, %20 digits, HTTP 200 msg, last-match opts, fences, translator's note)", test_round84_non_redaction_hardening)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 

@@ -382,6 +382,7 @@ string GetOptionValue(string options, string name)
 	target = ToAsciiLower(target);
 	if (target.empty()) return "";
 
+	string foundValue = "";
 	int pos = 0;
 	int len = options.length();
 	while (pos < len)
@@ -400,14 +401,14 @@ string GetOptionValue(string options, string name)
 			{
 				string value = (eq + 1 < part.length()) ? part.substr(eq + 1) : "";
 				value = TrimWhitespace(value);
-				return value;
+				foundValue = value;
 			}
 		}
 
 		pos = end + 1;
 	}
 
-	return "";
+	return foundValue;
 }
 
 void ClearCache()
@@ -3010,7 +3011,7 @@ string ExtractErrorObjectMessage(JsonValue errNode, int depth = 0)
 	return ExtractNonEmptyJsonString(errNode);
 }
 
-string getErrorMessage(JsonValue root)
+string getErrorMessage(JsonValue root, bool allowTopLevelFallback = true)
 {
 	if (root.isObject())
 	{
@@ -3029,14 +3030,17 @@ string getErrorMessage(JsonValue root)
 			}
 		}
 
-		string detailMsg = ExtractErrorDetailMessage(root["detail"]);
-		if (!detailMsg.empty()) return detailMsg;
+		if (allowTopLevelFallback)
+		{
+			string detailMsg = ExtractErrorDetailMessage(root["detail"]);
+			if (!detailMsg.empty()) return detailMsg;
 
-		string rootMsg = ExtractNonEmptyJsonString(root["message"]);
-		if (!rootMsg.empty()) return rootMsg;
+			string rootMsg = ExtractNonEmptyJsonString(root["message"]);
+			if (!rootMsg.empty()) return rootMsg;
 
-		string rootMsgShort = ExtractNonEmptyJsonString(root["msg"]);
-		if (!rootMsgShort.empty()) return rootMsgShort;
+			string rootMsgShort = ExtractNonEmptyJsonString(root["msg"]);
+			if (!rootMsgShort.empty()) return rootMsgShort;
+		}
 	}
 	return "";
 }
@@ -3109,6 +3113,18 @@ string BuildPostBody(string systemPrompt, string userText)
 	return "{" + modelStr + paramsStr + "\"messages\": [{ \"role\": \"system\", \"content\": \"" + EscapeJson(systemPrompt) + "\" },{ \"role\": \"user\", \"content\": \"" + EscapeJson(userText) + "\" }]}";
 }
 
+bool HasChoiceObject(JsonValue root)
+{
+	JsonValue choices = root["choices"];
+	if (!choices.isArray()) return false;
+	int choiceCount = choices.size();
+	for (int i = 0; i < choiceCount; i++)
+	{
+		if (choices[i].isObject()) return true;
+	}
+	return false;
+}
+
 bool FlushSseEvent(
 	string eventType,
 	string eventData,
@@ -3136,7 +3152,8 @@ bool FlushSseEvent(
 	{
 		parsedAnyChunk = true;
 
-		string chunkErr = getErrorMessage(chunkRoot);
+		bool hasChunkChoices = HasChoiceObject(chunkRoot);
+		string chunkErr = getErrorMessage(chunkRoot, isHttpError || !hasChunkChoices);
 		if (!chunkErr.empty())
 		{
 			fatalErr = RedactSecrets(isHttpError ? ("HTTP " + formatInt(status) + " API error: " + chunkErr) : ("API error: " + chunkErr));
@@ -3578,7 +3595,8 @@ string SendTranslationRequest(string baseUrl, string SendHeader, string systemPr
 	}
 	else if (parsedObj)
 	{
-		string error = getErrorMessage(Root);
+		bool hasChoiceText = !TrimWhitespace(getChoiceMessageContent(Root)).empty() || !TrimWhitespace(getChoiceDeltaContent(Root)).empty();
+		string error = getErrorMessage(Root, !hasChoiceText);
 		if (!error.empty())
 		{
 			SetLastError("API error: " + error);
@@ -4101,7 +4119,21 @@ int CountLeftAdjacentPercent20(string textLower)
 		if (idx < 0) break;
 		if (idx > 0 && IsUrlEncodedLeftWordOrEscapeNeighbor(textLower, idx - 1))
 		{
-			count++;
+			if (DigitValue(textLower.substr(idx - 1, 1)) >= 0)
+			{
+				int rightPos = idx + 3;
+				int skippedRight = SkipProtectionTokenForward(textLower, rightPos);
+				while (skippedRight > rightPos)
+				{
+					rightPos = skippedRight;
+					skippedRight = SkipProtectionTokenForward(textLower, rightPos);
+				}
+				if (IsUrlEncodedRightWordChar(textLower, rightPos)) count++;
+			}
+			else
+			{
+				count++;
+			}
 		}
 		pos = idx + 3;
 	}
@@ -4186,10 +4218,13 @@ bool IsLikelyUrlEncodedOutput(string text, string originalText)
 	if (CountSubstr(textLower, "%0d") > CountSubstr(origLower, "%0d")) return true;
 	if (CountNewLetterHexEscapes(textLower, origLower) > 0) return true;
 
-	int newLeftAdjSpace = CountLeftAdjacentPercent20(textLower) - CountLeftAdjacentPercent20(origLower);
+	string noHttpTextLower = ToAsciiLower(noHttpText);
+	string noHttpOrigLower = ToAsciiLower(noHttpOrig);
+
+	int newLeftAdjSpace = CountLeftAdjacentPercent20(noHttpTextLower) - CountLeftAdjacentPercent20(noHttpOrigLower);
 	if (newLeftAdjSpace > 0) return true;
 
-	int newBridgedSpace = CountBridgedPercent20(ToAsciiLower(noHttpText)) - CountBridgedPercent20(ToAsciiLower(noHttpOrig));
+	int newBridgedSpace = CountBridgedPercent20(noHttpTextLower) - CountBridgedPercent20(noHttpOrigLower);
 	if (newBridgedSpace > 0) return true;
 
 	bool hasNoSpace = noHttpText.find(" ") < 0;
@@ -4244,7 +4279,7 @@ int FindHereIsWrapperEnd(string text, string dstLang, string originalText = "")
 	if (header.empty()) return -1;
 
 	bool suppressOutput = IsEnglishColonSafeguard(dstLang, originalText);
-	if (header.find("translat") >= 0 || header.find("subtitle") >= 0 || header.find("caption") >= 0 || (!suppressOutput && header.find("output") >= 0))
+	if (header.find("translation") >= 0 || header.find("translated") >= 0 || header.find("subtitle") >= 0 || header.find("caption") >= 0 || (!suppressOutput && header.find("output") >= 0))
 	{
 		return colonPos + 1;
 	}
@@ -4410,12 +4445,52 @@ string NormalizeBrTags(string text)
 	return outText;
 }
 
+string DecodeCommonUrlEscapesOutsideHttpUrls(string text)
+{
+	string lower = ToAsciiLower(text);
+	string ret = "";
+	int pos = 0;
+	int len = text.length();
+
+	while (pos < len)
+	{
+		int httpIdx = lower.find("http://", pos);
+		int httpsIdx = lower.find("https://", pos);
+		int urlStart = -1;
+		if (httpIdx >= 0) urlStart = httpIdx;
+		if (httpsIdx >= 0 && (urlStart < 0 || httpsIdx < urlStart)) urlStart = httpsIdx;
+
+		if (urlStart < 0)
+		{
+			ret += DecodeCommonUrlEscapes(text.substr(pos));
+			break;
+		}
+
+		if (urlStart > pos)
+		{
+			ret += DecodeCommonUrlEscapes(text.substr(pos, urlStart - pos));
+		}
+
+		int urlEnd = urlStart;
+		while (urlEnd < len)
+		{
+			string ch = text.substr(urlEnd, 1);
+			if (IsWhitespaceChar(ch) || ch == ")" || ch == "]" || ch == ">" || ch == "\"" || ch == "'") break;
+			urlEnd++;
+		}
+		ret += text.substr(urlStart, urlEnd - urlStart);
+		pos = urlEnd;
+	}
+
+	return ret;
+}
+
 string CleanTranslatedText(string ret, string dstLang = "", string originalText = "")
 {
 	ret = StripThinkingBlocks(ret);
 	if (IsLikelyUrlEncodedOutput(ret, originalText))
 	{
-		ret = DecodeCommonUrlEscapes(ret);
+		ret = DecodeCommonUrlEscapesOutsideHttpUrls(ret);
 	}
 	ret = NormalizeBrTags(ret);
 	ret.replace("\r\n", "\n");
@@ -4461,7 +4536,7 @@ bool HasInstructionalWrapper(string text, string dstLang = "", string originalTe
 		if (lower.find("translation:") == 0 || lower.find("translated text:") == 0) return true;
 		if (lower.find("translated subtitle:") == 0 || lower.find("output:") == 0) return true;
 	}
-	if (probe.find("```") >= 0) return true;
+	if (CountSubstr(probe, "```") > CountSubstr(originalText, "```")) return true;
 	return false;
 }
 
