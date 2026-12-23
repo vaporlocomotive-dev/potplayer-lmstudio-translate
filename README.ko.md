@@ -53,7 +53,7 @@ Get-ChildItem -LiteralPath . | Unblock-File
 C:\Program Files\DAUM\PotPlayer\Extension\Subtitle\Translate\SubtitleTranslate - LM Studio.as.bak-codex-yyyyMMdd-HHmmssfff-<8hex>
 ```
 
-- `Hidden`/`System` 속성의 원본·대상 파일, 리파스 포인트(심볼릭 링크/정션), UNC/네트워크 경로(`\\server\share`), NTFS 대체 데이터 스트림(`:`), 장치/확장 경로 접두사(`\\?\`, `\\.\`, 해석할 수 없는 `Volume{...}`·`GLOBALROOT` 별칭은 오류 로그를 쓰지 않고 안전하게 실패), Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), 끝 점/공백 경로 세그먼트, 와일드카드, 동일 파일 충돌(Windows 8.3 짧은 이름 별칭 포함)을 거부합니다.
+- `Hidden`/`System` 속성의 원본·대상 파일, 리파스 포인트(심볼릭 링크/정션), UNC/네트워크 경로(`\\server\share`), NTFS 대체 데이터 스트림(`:`), 장치/확장 경로 접두사(`\\?\`, `\\.\`, 해석할 수 없는 Win32 장치 네임스페이스 별칭 `Volume{...}`·`GLOBALROOT`·`DosDevices`·`GLOBAL`·`HarddiskVolume*` 등은 오류 로그를 쓰지 않고 안전하게 실패), Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`, `LPT1`–`LPT9`, 위첨자 `COM¹`–`COM³`·`LPT¹`–`LPT³`), 끝 점/공백 경로 세그먼트, 와일드카드, 동일 파일 충돌(Windows 8.3 짧은 이름 별칭 포함)을 거부합니다.
 
 설치 후 PotPlayer를 재시작하세요.
 
@@ -150,7 +150,7 @@ int MaxCacheItems = 256;
 dist\potplayer-lmstudio-translate.zip
 ```
 
-zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개), 대소문자 구분 파일명, 모든 항목의 SHA-256 다이제스트를 검증합니다. 또한 `-OutputDir`은 설치 스크립트와 동일한 경로 안전 검사(UNC/네트워크 경로, 리파스 포인트, 동일 파일 충돌 거부 포함)로 검증하며, `Hidden`/`System` 원본 파일 패키징을 거부합니다. 포함되는 파일은 다음과 같습니다.
+zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개), 대소문자 구분 파일명, 모든 항목의 SHA-256 다이제스트를 검증합니다. 또한 `-OutputDir`에 경로 안전 검사(UNC/네트워크 경로, 리파스 포인트, `-OutputDir` 위치의 기존 파일, 아카이브 경로의 기존 디렉터리 거부 포함)를 적용하며, `Hidden`/`System` 속성의 출력 디렉터리·원본 파일·기존 릴리즈 아카이브를 거부합니다. 포함되는 파일은 다음과 같습니다.
 
 - `SubtitleTranslate - LM Studio.as`
 - `install_lmstudio_translator.ps1`

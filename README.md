@@ -53,7 +53,7 @@ Installer behavior and safety checks:
 C:\Program Files\DAUM\PotPlayer\Extension\Subtitle\Translate\SubtitleTranslate - LM Studio.as.bak-codex-yyyyMMdd-HHmmssfff-<8hex>
 ```
 
-- Rejects `Hidden`/`System` source and destination files, reparse points (symlinks/junctions), UNC/network paths (`\\server\share`), NTFS Alternate Data Streams (`:`), device/extended path prefixes (`\\?\`, `\\.\`, including unresolvable `Volume{...}` and `GLOBALROOT` aliases which fail closed without writing an error log), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), trailing dot/space path segments, wildcards, and same-file collisions (including Windows 8.3 short-name aliases).
+- Rejects `Hidden`/`System` source and destination files, reparse points (symlinks/junctions), UNC/network paths (`\\server\share`), NTFS Alternate Data Streams (`:`), device/extended path prefixes (`\\?\`, `\\.\`, including unresolvable Win32 device-namespace aliases such as `Volume{...}`, `GLOBALROOT`, `DosDevices`, `GLOBAL`, and `HarddiskVolume*`, which fail closed without writing an error log), Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`, `LPT1`–`LPT9`, and superscript `COM¹`–`COM³`/`LPT¹`–`LPT³`), trailing dot/space path segments, wildcards, and same-file collisions (including Windows 8.3 short-name aliases).
 
 Restart PotPlayer after installation.
 
@@ -152,7 +152,7 @@ Output:
 dist\potplayer-lmstudio-translate.zip
 ```
 
-The zip is built atomically via a temporary archive, verified for exact flat entry count, case-sensitive names, and SHA-256 digests of every entry, validates `-OutputDir` with the same path-safety checks as the installer (including rejecting UNC/network paths, reparse points, and same-file collisions), refuses `Hidden` or `System` source files, and includes:
+The zip is built atomically via a temporary archive, verified for exact flat entry count (5 entries), case-sensitive names, and SHA-256 digests of every entry, validates `-OutputDir` with path-safety checks (including rejecting UNC/network paths, reparse points, existing files at `-OutputDir`, and existing directories at the archive path), refuses `Hidden` or `System` output directories, source files, and existing release archives, and includes:
 
 - `SubtitleTranslate - LM Studio.as`
 - `install_lmstudio_translator.ps1`

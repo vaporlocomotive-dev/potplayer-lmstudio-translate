@@ -194,6 +194,13 @@ if (Test-Path -LiteralPath $OutputDir -PathType Leaf) {
 Assert-NoFileAncestor -Path $OutputDir -Name "Output directory"
 Assert-NoReparsePoint -Path $OutputDir -Name "Output directory"
 
+if (Test-Path -LiteralPath $OutputDir -PathType Container) {
+	$existingOutputDirAttrs = [System.IO.File]::GetAttributes($OutputDir)
+	if ((($existingOutputDirAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($existingOutputDirAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+		throw "Refusing to write release archive into Hidden or System output directory: $OutputDir"
+	}
+}
+
 $packageName = "potplayer-lmstudio-translate"
 $zipPath = Join-Path -Path $OutputDir -ChildPath "$packageName.zip"
 

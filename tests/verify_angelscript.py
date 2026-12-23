@@ -4506,6 +4506,114 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         # Case-insensitive code-fence language tag matching dstLang (e.g. ```KO with Korean) is stripped cleanly.
         assert mod.call("StripMarkdownCodeFence", s("```KO\n안녕\n```"), s("Korean")).to_str() == "안녕"
 
+    def test_round8_redaction_and_sse_hardening():
+        mod.reset()
+        # R8-H1: preserveAuthScheme on colon and '=' secret keys prevents Bearer/Basic token leaks.
+        r8_cases = [
+            ("x-api-key: Bearer supersecret123", "x-api-key: Bearer [REDACTED]", ["supersecret123"]),
+            ("token: Basic dXNlcjpwYXNz", "token: Basic [REDACTED]", ["dXNlcjpwYXNz"]),
+            ("x-api-key=Bearer supersecret123", "x-api-key=Bearer [REDACTED]", ["supersecret123"]),
+            ('{"token": "Bearer abc=def=="}', '{"token": "Bearer [REDACTED]"}', ["abc=def=="]),
+            ('{"error": "x-api-key: Bearer \\"my secret with spaces\\""}', '{"error": "x-api-key: Bearer \\"[REDACTED]\\""}', ["my secret with spaces"]),
+            ('{"error": "Bearer abc=def=="}', '{"error": "Bearer [REDACTED]"}', ["abc=def=="]),
+            ('Bearer token = "my secret"', 'Bearer [REDACTED] = "[REDACTED]"', ["my secret"]),
+            ("Cookie: sid=abc}; next=xyz>1]2", "Cookie: [REDACTED]", ["abc", "xyz"]),
+        ]
+        for raw, expected, forbidden in r8_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red, f"Secret {secret!r} leaked in {red!r}"
+            red2 = mod.call("RedactSecrets", s(red)).to_str()
+            assert red2 == red, f"RedactSecrets not idempotent: {red!r} -> {red2!r}"
+
+        # R8-H2: Unclosed escaped quotes inside JSON strings must stop at unescaped closing quote.
+        unclosed_dq = '{"err": "Bearer \\"mysecret", "ok": "visible"}'
+        red_dq = mod.call("RedactSecrets", s(unclosed_dq)).to_str()
+        assert red_dq == '{"err": "Bearer \\"[REDACTED]", "ok": "visible"}', f"Unexpected unclosed \\\" redaction: {red_dq!r}"
+        assert "mysecret" not in red_dq and '"ok": "visible"' in red_dq
+
+        unclosed_sq = "{'err': 'Bearer \\'mysecret', 'ok': 'visible'}"
+        red_sq = mod.call("RedactSecrets", s(unclosed_sq)).to_str()
+        assert red_sq == "{'err': 'Bearer \\'[REDACTED]', 'ok': 'visible'}", f"Unexpected unclosed \\' redaction: {red_sq!r}"
+        assert "mysecret" not in red_sq and "'ok': 'visible'" in red_sq
+
+        # R8-H3: Backslash before CR/LF must not skip newline reset in quoteScanPos or quoted value scans.
+        bs_nl_dq = '"foo\\\nCookie: sid="a"; next=secret123'
+        red_bs_dq = mod.call("RedactSecrets", s(bs_nl_dq)).to_str()
+        assert "secret123" not in red_bs_dq, f"Cookie secret leaked after trailing backslash newline: {red_bs_dq!r}"
+        assert red_bs_dq == '"foo\\\nCookie: [REDACTED]'
+
+        bs_crlf_sq = "'foo\\\r\nCookie: sid='a'; next=secret456"
+        red_bs_sq = mod.call("RedactSecrets", s(bs_crlf_sq)).to_str()
+        assert "secret456" not in red_bs_sq, f"Cookie secret leaked after trailing backslash CRLF: {red_bs_sq!r}"
+        assert red_bs_sq == "'foo\\\r\nCookie: [REDACTED]"
+
+        bs_nl_val = 'token: "abc\\\nvisible_next_line'
+        red_bs_val = mod.call("RedactSecrets", s(bs_nl_val)).to_str()
+        assert "abc" not in red_bs_val and "visible_next_line" in red_bs_val, f"Unexpected newline swallow: {red_bs_val!r}"
+
+        # R8-M1: UpdateSseJsonTrack single-line O(N) cached find() on pathological escaped-quote/brace line.
+        big_str = '\\"' * 1500
+        sse_ok = f'data: {{"pad":"{big_str}","choices":[{{"delta":{{"content":"OK"}}}}]}}\n\ndata: [DONE]\n\n'
+        content_out = s("")
+        err_out = s("")
+        t0 = time.perf_counter()
+        ok = mod.call("TryParseSseResponse", s(sse_ok), False, 200, content_out, err_out)
+        elapsed = time.perf_counter() - t0
+        assert ok is True and content_out.to_str() == "OK" and err_out.to_str() == ""
+        assert elapsed < 0.5, f"Pathological single-line SSE took {elapsed:.3f}s (expected < 0.5s)"
+
+        # Single-line pathological unclosed JSON followed by second chunk should stay fast and not leak/crash.
+        sse_bad = 'data: {"pad":"' + ('\\"' * 1500) + '\ndata: still_unclosed\n\n'
+        content_bad = s("")
+        err_bad = s("")
+        t1 = time.perf_counter()
+        ok_bad = mod.call("TryParseSseResponse", s(sse_bad), False, 200, content_bad, err_bad)
+        elapsed_bad = time.perf_counter() - t1
+        assert ok_bad is False
+        assert elapsed_bad < 0.5, f"Malformed single-line SSE took {elapsed_bad:.3f}s (expected < 0.5s)"
+
+        # R8-H4 (Gemini Helium High audit): even-backslash quoted keys, control-char / JSON-escaped boundaries,
+        # repeated key token, non-auth password/secret keys, and <think ...> attribute/whitespace open tags.
+        audit_cases = [
+            ('\\\\"token\\\\": "secret123"', '\\\\"token\\\\": "[REDACTED]"', ["secret123"]),
+            ('foo \\\\"token\\\\": "secret123"', 'foo \\\\"token\\\\": "[REDACTED]"', ["secret123"]),
+            ("err\x01Cookie: sid=a; csrf=secret123", "err\x01Cookie: [REDACTED]", ["secret123"]),
+            ("err\x01token=secret123", "err\x01token=[REDACTED]", ["secret123"]),
+            ("err\x01Bearer secret123", "err\x01Bearer [REDACTED]", ["secret123"]),
+            ('"foo\\\x01Cookie: sid="a"; next=secret123', '"foo\\\x01Cookie: [REDACTED]', ["secret123"]),
+            ('{"err":"line1\\ntoken=secret123"}', '{"err":"line1\\ntoken=[REDACTED]"}', ["secret123"]),
+            ('{"err":"line1\\nCookie: sid=a; csrf=secret123"}', '{"err":"line1\\nCookie: [REDACTED]"}', ["secret123"]),
+            ('{"err":"line1\\nBearer secret123"}', '{"err":"line1\\nBearer [REDACTED]"}', ["secret123"]),
+            ("token: token: secret123", "token: token: [REDACTED]", ["secret123"]),
+            ('{"error": "token: token: secret123"}', '{"error": "token: token: [REDACTED]"}', ["secret123"]),
+            (("token: " * 200) + "secret123", ("token: " * 200) + "[REDACTED]", ["secret123"]),
+            ('password: "basic supersecret123"', 'password: "[REDACTED]"', ["basic", "supersecret123"]),
+            ('secret: "oauth mysecret"', 'secret: "[REDACTED]"', ["oauth", "mysecret"]),
+            ('client_secret="bearer topsecret"', 'client_secret="[REDACTED]"', ["bearer", "topsecret"]),
+        ]
+        for raw, expected, forbidden in audit_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red, f"Secret {secret!r} leaked in {red!r}"
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"Not idempotent: {red!r}"
+
+        # Even preceding backslashes before 'n' in JSON string must NOT be treated as \n boundary.
+        even_bs_n = '{"err":"line1\\\\ntoken=keep"}'
+        assert mod.call("RedactSecrets", s(even_bs_n)).to_str() == even_bs_n
+
+        # StripThinkingBlocks must preserve leading visible text before <think ...> / <thought ...> with spaces/attrs.
+        for inp, expected_prefix in [
+            ("Hello<think >reasoning</think>World", "Hello"),
+            ('Hello<think id="1">reasoning</think>World', "Hello"),
+            ("Hello<thought >reasoning</thought>World", "Hello"),
+        ]:
+            stripped = mod.call("StripThinkingBlocks", s(inp)).to_str()
+            assert stripped.startswith(expected_prefix), f"StripThinkingBlocks({inp!r}) dropped leading text: {stripped!r}"
+            assert mod.call("ContainsThinkingTag", s(stripped)) is True
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
@@ -4536,6 +4644,7 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("Round 7 M3 bridged %20 across tokens & colons/semicolons", test_round7_m3_bridged_percent20_tokens_and_colons)
     runner.check("Round 7 M4 LIFO HTML, uint64 errors, nested detail, URL segments, br tags, last_error, fences", test_round7_m4_hardening_regressions)
     runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
+    runner.check("Round 8 redaction (preserveAuthScheme, unclosed escapes, backslash-NL) & SSE O(N) track", test_round8_redaction_and_sse_hardening)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 

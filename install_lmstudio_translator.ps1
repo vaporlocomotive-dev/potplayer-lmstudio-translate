@@ -266,9 +266,15 @@ function Test-UnresolvableDeviceAlias {
 		$candidate = $Matches[1]
 	}
 
+	$hadDevicePrefix = $false
 	while ($true) {
+		if ($candidate.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+			$candidate.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+			return $false
+		}
 		if ($candidate.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
 			$candidate.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
+			$hadDevicePrefix = $true
 			$remainder = $candidate.Substring(4)
 			if ($remainder.StartsWith('Volume{', [System.StringComparison]::OrdinalIgnoreCase) -or
 				$remainder.StartsWith('GLOBALROOT\', [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -279,6 +285,10 @@ function Test-UnresolvableDeviceAlias {
 			continue
 		}
 		break
+	}
+
+	if ($hadDevicePrefix -and $candidate -notmatch '^[A-Za-z]:\\') {
+		return $true
 	}
 
 	return $false
