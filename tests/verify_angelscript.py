@@ -4604,15 +4604,97 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         even_bs_n = '{"err":"line1\\\\ntoken=keep"}'
         assert mod.call("RedactSecrets", s(even_bs_n)).to_str() == even_bs_n
 
-        # StripThinkingBlocks must preserve leading visible text before <think ...> / <thought ...> with spaces/attrs.
-        for inp, expected_prefix in [
-            ("Hello<think >reasoning</think>World", "Hello"),
-            ('Hello<think id="1">reasoning</think>World', "Hello"),
-            ("Hello<thought >reasoning</thought>World", "Hello"),
+        # StripThinkingBlocks must strip <think ...> / <thought ...> with spaces/attrs while preserving visible text,
+        # and still reject unclosed attribute thinking tags via ContainsThinkingTag.
+        for inp, expected in [
+            ("Hello<think >reasoning</think>World", "HelloWorld"),
+            ('Hello<think id="1">reasoning</think>World', "HelloWorld"),
+            ("Hello<thought >reasoning</thought>World", "HelloWorld"),
+            ('<think type="x">secret reasoning</think>안녕', "안녕"),
+            ('<thought lang="en">hmm</thought>안녕', "안녕"),
         ]:
             stripped = mod.call("StripThinkingBlocks", s(inp)).to_str()
-            assert stripped.startswith(expected_prefix), f"StripThinkingBlocks({inp!r}) dropped leading text: {stripped!r}"
-            assert mod.call("ContainsThinkingTag", s(stripped)) is True
+            assert stripped == expected, f"StripThinkingBlocks({inp!r}) = {stripped!r}, expected {expected!r}"
+            assert mod.call("ContainsThinkingTag", s(stripped)) is False
+
+        unclosed_attr = 'Hello<think id="1">unclosed reasoning'
+        assert mod.call("StripThinkingBlocks", s(unclosed_attr)).to_str() == unclosed_attr
+        assert mod.call("ContainsThinkingTag", s(unclosed_attr)) is True
+
+        # R8.2: full-header closeQuote.length()==2 unescaped quote stop + matching closeQuote==openQuote leak fix.
+        full_hdr_cases = [
+            ('log: \\"authorization: Bearer secret123", "next": "ok"', 'log: \\"authorization: Bearer [REDACTED]", "next": "ok"', ["secret123"]),
+            ("log: \\'authorization: Bearer secret123', 'next': 'ok'", "log: \\'authorization: Bearer [REDACTED]', 'next': 'ok'", ["secret123"]),
+            ('log: \\"cookie: sid=abc; x=1", "next": "ok"', 'log: \\"cookie: [REDACTED]", "next": "ok"', ["sid=abc"]),
+            ('\\"cookie: \\"sid=secret123\\"', '\\"cookie: \\"[REDACTED]\\"', ["secret123"]),
+            ('\\"authorization: Basic \\"dXNlcjpwYXNz\\"', '\\"authorization: Basic \\"[REDACTED]\\"', ["dXNlcjpwYXNz"]),
+            ('log: \\"cookie: "sid=secret123", "next": "ok"', 'log: \\"cookie: "[REDACTED]", "next": "ok"', ["secret123"]),
+            ('log: \\"cookie: "sid=secret123"\\"', 'log: \\"cookie: "[REDACTED]"\\"', ["secret123"]),
+            ('\\"authorization: Basic "dXNlcjpwYXNz"', '\\"authorization: Basic "[REDACTED]"', ["dXNlcjpwYXNz"]),
+            ('\\"authorization: Basic "dXNlcjpwYXNz"\\"', '\\"authorization: Basic "[REDACTED]"\\"', ["dXNlcjpwYXNz"]),
+            ('log: \\"authorization: Basic "dXNlcjpwYXNz", "next": "ok"', 'log: \\"authorization: Basic "[REDACTED]", "next": "ok"', ["dXNlcjpwYXNz"]),
+        ]
+        for raw, expected, forbidden in full_hdr_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red
+            assert mod.call("RedactSecrets", s(red)).to_str() == red
+
+        # R8.2: leading \ / \\ before unquoted secrets (without corrupting valid JSON escapes or closing quotes).
+        bs_cases = [
+            ("token: \\\\secret123", "token: \\\\[REDACTED]", ["secret123"]),
+            ("token: \\secret123", "token: \\[REDACTED]", ["secret123"]),
+            ("x-api-key: Bearer \\\\secret123", "x-api-key: Bearer \\\\[REDACTED]", ["secret123"]),
+            ("x-api-key: Bearer \\secret123", "x-api-key: Bearer \\[REDACTED]", ["secret123"]),
+            ('{"error": "x-api-key: Bearer \\\\\\"mysecret\\\\\\""}', '{"error": "x-api-key: Bearer \\\\\\"[REDACTED]"}', ["mysecret"]),
+        ]
+        for raw, expected, forbidden in bs_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red
+            assert mod.call("RedactSecrets", s(red)).to_str() == red
+
+        # Valid JSON with \n or trailing \\ before closing " must remain uncorrupted.
+        for safe_json in [
+            '{"error": "Invalid token: \\nPlease retry"}',
+            '{"error": "bad token: \\\\", "next": "ok"}',
+        ]:
+            assert mod.call("RedactSecrets", s(safe_json)).to_str() == safe_json
+
+        # R8.2: Windows paths glued to ASS overrides or HTML tags must not be split on \N/\n/\h.
+        for path_sub in [
+            "{\\an8}C:\\New\\file",
+            "{\\an8} C:\\New\\file",
+            "{\\an8}C:\\net\\home",
+            "{\\an8}\\\\server\\new\\home",
+            "<i>C:\\New\\file</i>",
+        ]:
+            toks_p = ASArray()
+            parts_p = ASArray()
+            ov_p = Box(False)
+            prot_p = mod.call("ProtectMarkup", s(path_sub), toks_p, parts_p, ov_p).to_str()
+            assert ov_p.v is False
+            assert "C:\\New\\file" in prot_p or "C:\\net\\home" in prot_p or "\\\\server\\new\\home" in prot_p, (
+                f"Windows path corrupted by ProtectMarkup({path_sub!r}) -> {prot_p!r}"
+            )
+            assert mod.call("RestoreMarkup", s(prot_p), toks_p, parts_p).to_str() == path_sub
+
+        # Legitimate ASS escapes with overrides must still be protected.
+        toks_a = ASArray()
+        parts_a = ASArray()
+        ov_a = Box(False)
+        prot_a = mod.call("ProtectMarkup", s("{\\an8}Hello\\NWorld\\nLine\\hSpace"), toks_a, parts_a, ov_a).to_str()
+        assert "\\N" not in prot_a and "\\n" not in prot_a and "\\h" not in prot_a
+        assert mod.call("RestoreMarkup", s(prot_a), toks_a, parts_a).to_str() == "{\\an8}Hello\\NWorld\\nLine\\hSpace"
+
+        # R8.2: NormalizeBaseUrl must reject 2048-char URL that would become 2049 chars with trailing '/'.
+        url_2048 = "http://example.com/" + ("a" * (2048 - len("http://example.com/")))
+        assert len(url_2048) == 2048
+        assert mod.call("NormalizeBaseUrl", s(url_2048)).to_str() == ""
+        url_2047 = "http://example.com/" + ("a" * (2047 - len("http://example.com/")))
+        assert len(mod.call("NormalizeBaseUrl", s(url_2047)).to_str()) == 2048
 
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)

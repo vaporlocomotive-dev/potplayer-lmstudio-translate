@@ -1097,7 +1097,9 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 
 	string mask = "[REDACTED]";
 	string secretDelim = " \t\r\n\"';,&#)]}>\\`";
+	string boundaryChars = " \t\r\n\"';,&?([{<=:/\\_`>|@~";
 	string lower = ToAsciiLower(text);
+	bool hasBackslash = (text.find("\\") >= 0);
 	string quotedNeedle = keyQuote.empty() ? "" : (keyQuote + innerKey);
 
 	string outText = "";
@@ -1191,7 +1193,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			int idx = lower.find(keyPart, pos);
 			if (idx < 0) break;
 
-			if (requireBoundary && idx > 0 && !IsRedactionBoundaryAt(text, idx))
+			if (requireBoundary && idx > 0 && boundaryChars.find(text.substr(idx - 1, 1)) < 0 && !IsRedactionBoundaryAt(text, idx))
 			{
 				pos = idx + 1;
 				continue;
@@ -1216,7 +1218,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			int idx = lower.find(prefixLower, pos);
 			if (idx < 0) break;
 
-			if (requireBoundary && idx > 0 && !IsRedactionBoundaryAt(text, idx))
+			if (requireBoundary && idx > 0 && boundaryChars.find(text.substr(idx - 1, 1)) < 0 && !IsRedactionBoundaryAt(text, idx))
 			{
 				pos = idx + 1;
 				continue;
@@ -1276,7 +1278,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 				schemeEnd++;
 			}
 
-			if (schemeEnd > valueStart && schemeEnd < len)
+			if (schemeEnd - valueStart >= 4 && schemeEnd < len)
 			{
 				string nextCh = text.substr(schemeEnd, 1);
 				if (nextCh == " " || nextCh == "\t")
@@ -1328,6 +1330,43 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			}
 		}
 
+		if (hasBackslash && openQuote.empty() && !redactFullHeaderValue && valueStart < len && text.substr(valueStart, 1) == "\\")
+		{
+			int bsSkip = valueStart;
+			while (bsSkip + 1 < len && text.substr(bsSkip, 2) == "\\\\")
+			{
+				bsSkip += 2;
+			}
+			if (bsSkip + 1 < len && (text.substr(bsSkip, 2) == "\\\"" || text.substr(bsSkip, 2) == "\\'"))
+			{
+				openQuote = text.substr(bsSkip, 2);
+				valueStart = bsSkip + 2;
+				while (valueStart < len)
+				{
+					string ch = text.substr(valueStart, 1);
+					if (ch == " " || ch == "\t") valueStart++;
+					else break;
+				}
+			}
+			else if (bsSkip < len)
+			{
+				string afterBs = text.substr(bsSkip, 1);
+				if (afterBs == "\\" && bsSkip + 1 < len)
+				{
+					string nextAfterBs = text.substr(bsSkip + 1, 1);
+					string jsonEscChars = "nrtbfux";
+					if (secretDelim.find(nextAfterBs) < 0 && jsonEscChars.find(ToAsciiLower(nextAfterBs)) < 0)
+					{
+						valueStart = bsSkip + 1;
+					}
+				}
+				else if (secretDelim.find(afterBs) < 0)
+				{
+					valueStart = bsSkip;
+				}
+			}
+		}
+
 		int valueEnd = valueStart;
 		if (openQuote.length() == 2 && (!redactFullHeaderValue || !keyQuote.empty()))
 		{
@@ -1353,11 +1392,6 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		else if (redactFullHeaderValue)
 		{
 			string closeQuote = keyQuote.empty() ? "" : openQuote;
-			if (keyQuote.empty() && !openQuote.empty())
-			{
-				valueStart = unquotedValueStart;
-				valueEnd = valueStart;
-			}
 			if (closeQuote.empty())
 			{
 				while (quoteScanPos < matchStart)
@@ -1438,6 +1472,15 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 				else if (inEscSingleQuote) closeQuote = "\\'";
 			}
 
+			bool sameQuoteFamily = (closeQuote == openQuote) ||
+				(closeQuote == "\\\"" && openQuote == "\"") ||
+				(closeQuote == "\\'" && openQuote == "'");
+			if (keyQuote.empty() && !openQuote.empty() && !sameQuoteFamily)
+			{
+				valueStart = unquotedValueStart;
+				valueEnd = valueStart;
+			}
+
 			while (valueEnd < len)
 			{
 				if (closeQuote.length() == 2)
@@ -1456,6 +1499,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 				}
 				string ch = text.substr(valueEnd, 1);
 				if (ch == "\r" || ch == "\n" || IsControlChar(ch)) break;
+				if ((closeQuote == "\\\"" && ch == "\"") || (closeQuote == "\\'" && ch == "'")) break;
 				if (closeQuote.length() == 1)
 				{
 					if (ch == "\\" && valueEnd + 1 < len)
@@ -2020,6 +2064,24 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 	int tLen = tok.length();
 	while (start < tLen)
 	{
+		if (start + 1 < tLen && tok.substr(start, 2) == "{\\")
+		{
+			int assEnd = FindAssTagEnd(tok, start);
+			if (assEnd >= start)
+			{
+				start = assEnd + 1;
+				continue;
+			}
+		}
+		if (tok.substr(start, 1) == "<")
+		{
+			int htmlEnd = FindHtmlTagEnd(tok, start);
+			if (htmlEnd >= start)
+			{
+				start = htmlEnd + 1;
+				continue;
+			}
+		}
 		string ch = tok.substr(start, 1);
 		if (ch == "\"" || ch == "'" || ch == "(" || ch == "[" || ch == "{" || ch == "<") start++;
 		else break;
@@ -2053,7 +2115,6 @@ int FindAssEscapeStart(string text, int pos, bool hasAssOverride)
 
 		if (isMatch)
 		{
-			if (hasAssOverride) return bs;
 			if (!(bs > 0 && text.substr(bs - 1, 1) == "\\"))
 			{
 				bool isPath = false;
@@ -2774,8 +2835,9 @@ string NormalizeBaseUrl(string url)
 		path = path.substr(0, path.length() - 3);
 	}
 
-	if (path.empty() || path == "/") return schemePrefix + normalizedAuthority + "/";
-	return schemePrefix + normalizedAuthority + path + "/";
+	string normalized = (path.empty() || path == "/") ? (schemePrefix + normalizedAuthority + "/") : (schemePrefix + normalizedAuthority + path + "/");
+	if (normalized.length() > 2048) return "";
+	return normalized;
 }
 
 string BuildSendHeader()
@@ -3110,13 +3172,12 @@ bool FlushSseEvent(
 	return false;
 }
 
-void UpdateSseJsonTrack(string &in piece, bool isFirstLine, int &inout braceDepth, bool &inout inString, bool &inout escaped, bool &inout seenOpenBrace, bool &inout invalidPrefix, bool &inout isDone)
+void UpdateSseJsonTrack(string &in piece, bool isFirstLine, int &inout braceDepth, bool &inout inString, bool &inout seenOpenBrace, bool &inout invalidPrefix, bool &inout isDone)
 {
 	if (isFirstLine)
 	{
 		braceDepth = 0;
 		inString = false;
-		escaped = false;
 		seenOpenBrace = false;
 		invalidPrefix = false;
 		isDone = false;
@@ -3128,7 +3189,6 @@ void UpdateSseJsonTrack(string &in piece, bool isFirstLine, int &inout braceDept
 			invalidPrefix = true;
 			return;
 		}
-		escaped = false;
 	}
 
 	if (invalidPrefix) return;
@@ -3184,11 +3244,7 @@ void UpdateSseJsonTrack(string &in piece, bool isFirstLine, int &inout braceDept
 			if (bsPos >= 0 && (qPos < 0 || bsPos < qPos))
 			{
 				if (bsPos + 1 < pLen) i = bsPos + 2;
-				else
-				{
-					escaped = true;
-					return;
-				}
+				else return;
 			}
 			else
 			{
@@ -3257,7 +3313,6 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 	bool hasEventData = false;
 	int jsonBraceDepth = 0;
 	bool jsonInString = false;
-	bool jsonEscaped = false;
 	bool jsonSeenOpenBrace = false;
 	bool jsonInvalidPrefix = false;
 	bool sseIsDone = false;
@@ -3285,7 +3340,6 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 				hasEventData = false;
 				jsonBraceDepth = 0;
 				jsonInString = false;
-				jsonEscaped = false;
 				jsonSeenOpenBrace = false;
 				jsonInvalidPrefix = false;
 				sseIsDone = false;
@@ -3313,7 +3367,6 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 					hasEventData = false;
 					jsonBraceDepth = 0;
 					jsonInString = false;
-					jsonEscaped = false;
 					jsonSeenOpenBrace = false;
 					jsonInvalidPrefix = false;
 					sseIsDone = false;
@@ -3352,7 +3405,6 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 					eventType = "";
 					jsonBraceDepth = 0;
 					jsonInString = false;
-					jsonEscaped = false;
 					jsonSeenOpenBrace = false;
 					jsonInvalidPrefix = false;
 					sseIsDone = false;
@@ -3370,7 +3422,7 @@ bool TryParseSseResponse(string body, bool isHttpError, int status, string &out 
 				eventData = piece;
 				hasEventData = true;
 			}
-			UpdateSseJsonTrack(piece, firstLine, jsonBraceDepth, jsonInString, jsonEscaped, jsonSeenOpenBrace, jsonInvalidPrefix, sseIsDone);
+			UpdateSseJsonTrack(piece, firstLine, jsonBraceDepth, jsonInString, jsonSeenOpenBrace, jsonInvalidPrefix, sseIsDone);
 		}
 	}
 
@@ -3551,11 +3603,12 @@ string SendTranslationRequest(string baseUrl, string SendHeader, string systemPr
 	return ret;
 }
 
-int FindThinkingOpenTag(string lower, string tagPrefix)
+int FindThinkingOpenTag(string lower, string tagPrefix, int startPos, int &out openLen)
 {
+	openLen = 0;
 	int len = lower.length();
 	int pLen = tagPrefix.length();
-	int pos = 0;
+	int pos = startPos;
 	while (pos < len)
 	{
 		int idx = lower.find(tagPrefix, pos);
@@ -3564,9 +3617,25 @@ int FindThinkingOpenTag(string lower, string tagPrefix)
 		if (after < len)
 		{
 			string ch = lower.substr(after, 1);
-			if (ch == ">" || ch == " " || ch == "\t" || ch == "\r" || ch == "\n")
+			if (ch == ">")
 			{
+				openLen = pLen + 1;
 				return idx;
+			}
+			if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n")
+			{
+				int limit = idx + 256;
+				if (limit > len) limit = len;
+				for (int j = after + 1; j < limit; j++)
+				{
+					string c2 = lower.substr(j, 1);
+					if (c2 == ">")
+					{
+						openLen = j - idx + 1;
+						return idx;
+					}
+					if (c2 == "<" || c2 == "\r" || c2 == "\n") break;
+				}
 			}
 		}
 		pos = after;
@@ -3580,22 +3649,27 @@ string StripThinkingBlocks(string text)
 
 	string lower = ToAsciiLower(text);
 	int len = text.length();
+	bool hasThinkAttr = (lower.find("<think ") >= 0 || lower.find("<think\t") >= 0 || lower.find("<think\r") >= 0 || lower.find("<think\n") >= 0 ||
+		lower.find("<thought ") >= 0 || lower.find("<thought\t") >= 0 || lower.find("<thought\r") >= 0 || lower.find("<thought\n") >= 0);
 	int origFirstOpen = -1;
-	int origThinkOpen = FindThinkingOpenTag(lower, "<think");
-	int origThoughtOpen = FindThinkingOpenTag(lower, "<thought");
+	int dummyLen = 0;
+	int origThinkOpen = hasThinkAttr ? FindThinkingOpenTag(lower, "<think", 0, dummyLen) : lower.find("<think>");
+	int origThoughtOpen = hasThinkAttr ? FindThinkingOpenTag(lower, "<thought", 0, dummyLen) : lower.find("<thought>");
 	if (origThinkOpen >= 0) origFirstOpen = origThinkOpen;
 	if (origThoughtOpen >= 0 && (origFirstOpen < 0 || origThoughtOpen < origFirstOpen)) origFirstOpen = origThoughtOpen;
 	string outText = "";
 	int pos = 0;
 	int nextThinkOpen = -2;
+	int nextThinkOpenLen = 7;
 	int nextThoughtOpen = -2;
+	int nextThoughtOpenLen = 9;
 	int nextThinkClose = -2;
 	int nextThoughtClose = -2;
 
 	while (pos < len)
 	{
-		if (nextThinkOpen != -1 && nextThinkOpen < pos) nextThinkOpen = lower.find("<think>", pos);
-		if (nextThoughtOpen != -1 && nextThoughtOpen < pos) nextThoughtOpen = lower.find("<thought>", pos);
+		if (nextThinkOpen != -1 && nextThinkOpen < pos) nextThinkOpen = hasThinkAttr ? FindThinkingOpenTag(lower, "<think", pos, nextThinkOpenLen) : lower.find("<think>", pos);
+		if (nextThoughtOpen != -1 && nextThoughtOpen < pos) nextThoughtOpen = hasThinkAttr ? FindThinkingOpenTag(lower, "<thought", pos, nextThoughtOpenLen) : lower.find("<thought>", pos);
 
 		int openIdx = -1;
 		int openLen = 0;
@@ -3604,13 +3678,13 @@ string StripThinkingBlocks(string text)
 		if (nextThinkOpen >= 0)
 		{
 			openIdx = nextThinkOpen;
-			openLen = 7;
+			openLen = nextThinkOpenLen;
 			openKind = "t";
 		}
 		if (nextThoughtOpen >= 0 && (openIdx < 0 || nextThoughtOpen < openIdx))
 		{
 			openIdx = nextThoughtOpen;
-			openLen = 9;
+			openLen = nextThoughtOpenLen;
 			openKind = "h";
 		}
 
@@ -3627,8 +3701,8 @@ string StripThinkingBlocks(string text)
 		{
 			while (!stack.empty() && scan < len)
 			{
-				if (nextThinkOpen != -1 && nextThinkOpen < scan) nextThinkOpen = lower.find("<think>", scan);
-				if (nextThoughtOpen != -1 && nextThoughtOpen < scan) nextThoughtOpen = lower.find("<thought>", scan);
+				if (nextThinkOpen != -1 && nextThinkOpen < scan) nextThinkOpen = hasThinkAttr ? FindThinkingOpenTag(lower, "<think", scan, nextThinkOpenLen) : lower.find("<think>", scan);
+				if (nextThoughtOpen != -1 && nextThoughtOpen < scan) nextThoughtOpen = hasThinkAttr ? FindThinkingOpenTag(lower, "<thought", scan, nextThoughtOpenLen) : lower.find("<thought>", scan);
 				if (nextThinkClose != -1 && nextThinkClose < scan) nextThinkClose = lower.find("</think>", scan);
 				if (nextThoughtClose != -1 && nextThoughtClose < scan) nextThoughtClose = lower.find("</thought>", scan);
 
@@ -3640,13 +3714,13 @@ string StripThinkingBlocks(string text)
 				{
 					evIdx = nextThinkOpen;
 					evKind = 1;
-					evLen = 7;
+					evLen = nextThinkOpenLen;
 				}
 				if (nextThoughtOpen >= 0 && (evIdx < 0 || nextThoughtOpen < evIdx))
 				{
 					evIdx = nextThoughtOpen;
 					evKind = 2;
-					evLen = 9;
+					evLen = nextThoughtOpenLen;
 				}
 				if (nextThinkClose >= 0 && (evIdx < 0 || nextThinkClose < evIdx))
 				{
@@ -3734,7 +3808,8 @@ bool ContainsThinkingTag(string text)
 {
 	if (text.empty()) return false;
 	string lower = ToAsciiLower(text);
-	return lower.find("<think>") >= 0 || lower.find("</think>") >= 0 || lower.find("<thought>") >= 0 || lower.find("</thought>") >= 0;
+	int dummyLen = 0;
+	return FindThinkingOpenTag(lower, "<think", 0, dummyLen) >= 0 || lower.find("</think>") >= 0 || FindThinkingOpenTag(lower, "<thought", 0, dummyLen) >= 0 || lower.find("</thought>") >= 0;
 }
 
 bool HasUnclosedThinkingTag(string raw)
