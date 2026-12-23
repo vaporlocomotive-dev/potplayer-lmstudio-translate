@@ -1161,6 +1161,10 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			}
 
 			int sepPos = idx + keyPart.length();
+			if (idx > 0 && text.substr(idx - 1, 1) == "`" && sepPos < len && text.substr(sepPos, 1) == "`")
+			{
+				sepPos++;
+			}
 			while (sepPos < len && (text.substr(sepPos, 1) == " " || text.substr(sepPos, 1) == "\t"))
 			{
 				sepPos++;
@@ -1213,7 +1217,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		else if (valueStart < len)
 		{
 			string qch = text.substr(valueStart, 1);
-			if (qch == "\"" || qch == "'")
+			if (qch == "\"" || qch == "'" || qch == "`")
 			{
 				unquotedValueStart = valueStart;
 				openQuote = qch;
@@ -1270,7 +1274,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 							else if (valueStart < len)
 							{
 								string postSchemeQuote = text.substr(valueStart, 1);
-								if (postSchemeQuote == "\"" || postSchemeQuote == "'")
+								if (postSchemeQuote == "\"" || postSchemeQuote == "'" || postSchemeQuote == "`")
 								{
 									unquotedValueStart = valueStart;
 									openQuote = postSchemeQuote;

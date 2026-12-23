@@ -4313,6 +4313,27 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
             ("err|sk-proj-mysecret123", "sk-proj-mysecret123", "err|[REDACTED]"),
             ("err@sk-proj-mysecret123", "sk-proj-mysecret123", "err@[REDACTED]"),
             ("~sk-proj-mysecret123", "sk-proj-mysecret123", "~[REDACTED]"),
+            # Backtick-quoted secret values and keys must be redacted (PR #9 M2 regression fix).
+            ("api_key: `SECRETVAL123`", "SECRETVAL123", "api_key: `[REDACTED]`"),
+            ("api_key=`SECRETVAL123`", "SECRETVAL123", "api_key=`[REDACTED]`"),
+            ("token: `SECRETVAL123`", "SECRETVAL123", "token: `[REDACTED]`"),
+            ("token=`SECRETVAL123`", "SECRETVAL123", "token=`[REDACTED]`"),
+            ("password: `SECRETVAL123`", "SECRETVAL123", "password: `[REDACTED]`"),
+            ("secret=`SECRETVAL123`", "SECRETVAL123", "secret=`[REDACTED]`"),
+            ("x-api-key: `SECRETVAL123`", "SECRETVAL123", "x-api-key: `[REDACTED]`"),
+            ("Bearer `SECRETVAL123`", "SECRETVAL123", "Bearer `[REDACTED]`"),
+            ("Bearer `dXNlcjpwYXNzMTIzNA==`", "dXNlcjpwYXNzMTIzNA==", "Bearer `[REDACTED]`"),
+            ("Authorization: Bearer `SECRETVAL123`", "SECRETVAL123", "Authorization: Bearer [REDACTED]"),
+            ("Authorization: `Bearer SECRETVAL123`", "SECRETVAL123", "Authorization: [REDACTED]"),
+            ("`api_key`: `SECRETVAL123`", "SECRETVAL123", "`api_key`: `[REDACTED]`"),
+            ("`token` = `SECRETVAL123`", "SECRETVAL123", "`token` = `[REDACTED]`"),
+            ("`api_key`: SECRETVAL123", "SECRETVAL123", "`api_key`: [REDACTED]"),
+            ("`Authorization`: `Basic SECRETVAL123`", "SECRETVAL123", "`Authorization`: [REDACTED]"),
+            ("`Authorization`: Basic SECRETVAL123", "SECRETVAL123", "`Authorization`: Basic [REDACTED]"),
+            ("`Cookie`: `sid=SECRETVAL123; a=1`", "SECRETVAL123", "`Cookie`: [REDACTED]"),
+            ('{"err": "api_key: `SECRETVAL123`"}', "SECRETVAL123", '{"err": "api_key: `[REDACTED]`"}'),
+            ("api_key: `SECRETVAL123", "SECRETVAL123", "api_key: `[REDACTED]"),
+            ("api_key: `secret with spaces`", "secret with spaces", "api_key: `[REDACTED]`"),
         ]
         for raw, secret, expected in cases:
             red1 = mod.call("RedactSecrets", s(raw)).to_str()
@@ -4320,6 +4341,14 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
             assert red1 == expected, f"RedactSecrets({raw!r}) = {red1!r}, expected {expected!r}"
             red2 = mod.call("RedactSecrets", s(red1)).to_str()
             assert red2 == red1, f"Not idempotent on {raw!r}: 1st={red1!r}, 2nd={red2!r}"
+
+        # SSE error event carrying a backtick-quoted secret must also be redacted.
+        sse_body = "event: error\ndata: api_key: `SECRETVAL123`\n\n"
+        sse_content = s("")
+        sse_err = s("")
+        assert mod.call("TryParseSseResponse", s(sse_body), False, 200, sse_content, sse_err) is True
+        assert "SECRETVAL123" not in sse_err.to_str(), f"SSE error leaked secret: {sse_err.to_str()!r}"
+        assert sse_err.to_str() == "API error: api_key: `[REDACTED]`"
 
     def test_round7_m3_bridged_percent20_tokens_and_colons() -> None:
         mod.reset()
