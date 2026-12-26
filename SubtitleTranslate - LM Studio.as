@@ -1772,6 +1772,12 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "bearer:", true, true);
 	message = RedactAfterPrefix(message, "\"bearer\":", true, true);
 	message = RedactAfterPrefix(message, "'bearer':", true, true);
+	message = RedactAfterPrefix(message, "authorization=", true, true);
+	message = RedactAfterPrefix(message, "\"authorization\"=", true, true);
+	message = RedactAfterPrefix(message, "'authorization'=", true, true);
+	message = RedactAfterPrefix(message, "proxy-authorization=", true, true);
+	message = RedactAfterPrefix(message, "\"proxy-authorization\"=", true, true);
+	message = RedactAfterPrefix(message, "'proxy-authorization'=", true, true);
 	message = RedactAfterPrefix(message, "cookie=", true, false);
 	message = RedactAfterPrefix(message, "\"cookie\"=", true, false);
 	message = RedactAfterPrefix(message, "'cookie'=", true, false);
@@ -2059,7 +2065,6 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 	tokEnd = -1;
 	int len = text.length();
 	if (slashPos < 0 || slashPos >= len) return false;
-	if (slashPos > 0 && text.substr(slashPos - 1, 1) == "\\") return true;
 
 	int tokStart = slashPos;
 	while (tokStart > 0)
@@ -2104,9 +2109,64 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 		else break;
 	}
 	int rem = tLen - start;
-	if (rem >= 2 && tok.substr(start, 2) == "\\\\") return true;
-	if (rem >= 3 && IsAsciiLetter(tok.substr(start, 1)) && tok.substr(start + 1, 2) == ":\\") return true;
-	return false;
+	bool isPathPrefix = (rem >= 2 && tok.substr(start, 2) == "\\\\") ||
+		(rem >= 3 && IsAsciiLetter(tok.substr(start, 1)) && tok.substr(start + 1, 2) == ":\\");
+	if (!isPathPrefix) return false;
+
+	int relSlash = slashPos - tokStart;
+	if (relSlash < start) return false;
+
+	// Do not extend Windows path classification past a closing HTML tag or ASS override block.
+	int scanPos = start;
+	while (scanPos < relSlash)
+	{
+		if (scanPos + 1 < tLen && tok.substr(scanPos, 2) == "</")
+		{
+			int closeEnd = FindHtmlTagEnd(tok, scanPos);
+			if (closeEnd >= scanPos)
+			{
+				tokEnd = tokStart + scanPos;
+				return false;
+			}
+		}
+		if (scanPos + 1 < tLen && tok.substr(scanPos, 2) == "{\\")
+		{
+			int assEnd = FindAssTagEnd(tok, scanPos);
+			if (assEnd >= scanPos)
+			{
+				tokEnd = tokStart + scanPos;
+				return false;
+			}
+		}
+		scanPos++;
+	}
+
+	// Clamp cached tokEnd before any subsequent closing HTML tag or ASS override in the same token.
+	int tailPos = relSlash + 1;
+	while (tailPos + 1 < tLen)
+	{
+		if (tok.substr(tailPos, 2) == "</")
+		{
+			int closeEnd = FindHtmlTagEnd(tok, tailPos);
+			if (closeEnd >= tailPos)
+			{
+				tokEnd = tokStart + tailPos;
+				break;
+			}
+		}
+		if (tok.substr(tailPos, 2) == "{\\")
+		{
+			int assEnd = FindAssTagEnd(tok, tailPos);
+			if (assEnd >= tailPos)
+			{
+				tokEnd = tokStart + tailPos;
+				break;
+			}
+		}
+		tailPos++;
+	}
+
+	return true;
 }
 
 bool IsWindowsPathToken(string text, int slashPos)
@@ -2132,7 +2192,14 @@ int FindAssEscapeStart(string text, int pos, bool hasAssOverride)
 
 		if (isMatch)
 		{
-			if (!(bs > 0 && text.substr(bs - 1, 1) == "\\"))
+			int prevBsCount = 0;
+			int back = bs - 1;
+			while (back >= 0 && text.substr(back, 1) == "\\")
+			{
+				prevBsCount++;
+				back--;
+			}
+			if ((prevBsCount % 2) == 0)
 			{
 				bool isPath = false;
 				if (bs < cachedTokEnd)
@@ -2356,6 +2423,34 @@ bool HasInvalidProtectedTokens(string text, array<string> &in protectedTokens, a
 	}
 
 	int orderCount = tagOrder.size();
+
+	// Only enforce strict LIFO nesting on output when the original source tags were LIFO-valid;
+	// pre-existing misnested source subtitles (e.g. <b><i>Hello</b></i>) should not be rejected
+	// when the model preserves every tag in valid open-before-close order.
+	bool origLifoValid = true;
+	array<string> origStack;
+	for (int i = 0; i < orderCount; i++)
+	{
+		int idx = tagOrder[i];
+		string baseName = tagBaseNames[idx];
+		if (tagIsClose[idx] == 0)
+		{
+			origStack.insertLast(baseName);
+		}
+		else if (tagPaired[idx] == 1)
+		{
+			int sSize = origStack.size();
+			if (sSize == 0 || origStack[sSize - 1] != baseName)
+			{
+				origLifoValid = false;
+				break;
+			}
+			origStack.removeAt(sSize - 1);
+		}
+	}
+
+	if (!origLifoValid) return false;
+
 	for (int i = 1; i < orderCount; i++)
 	{
 		int keyIdx = tagOrder[i];
@@ -2618,7 +2713,7 @@ string findContentDepth(JsonValue node, int depth, int &inout visitedNodes)
 			if (visitedNodes >= 2000) return "";
 			string k = keys[i];
 			string kLower = ToAsciiLower(k);
-			if (kLower == "error" || kLower == "reasoning" || kLower == "reasoning_content" || kLower == "reasoning_details" || kLower == "thinking" || kLower == "thought" || kLower == "thoughts" || kLower == "refusal" || kLower == "summary" || kLower == "summary_text" || kLower == "redacted_thinking")
+			if (kLower == "error" || kLower == "reasoning" || kLower == "reasoning_content" || kLower == "reasoning_details" || kLower == "thinking" || kLower == "thought" || kLower == "thoughts" || kLower == "refusal" || kLower == "summary" || kLower == "summary_text" || kLower == "redacted_thinking" || kLower.find("thinking") >= 0 || kLower.find("reasoning") >= 0 || kLower.find("thought") >= 0)
 			{
 				continue;
 			}
@@ -2967,7 +3062,7 @@ string ExtractErrorDetailMessage(JsonValue detailNode, int depth = 0)
 	{
 		for (int i = 0, len = detailNode.size(); i < len; i++)
 		{
-			string itemMsg = ExtractErrorObjectMessage(detailNode[i], depth + 1);
+			string itemMsg = ExtractErrorDetailMessage(detailNode[i], depth + 1);
 			if (!itemMsg.empty()) return itemMsg;
 		}
 	}
@@ -2984,6 +3079,9 @@ string ExtractErrorObjectMessage(JsonValue errNode, int depth = 0)
 
 		string detail = ExtractErrorDetailMessage(errNode["detail"], depth + 1);
 		if (!detail.empty()) return detail;
+
+		string nestedErr = ExtractErrorDetailMessage(errNode["error"], depth + 1);
+		if (!nestedErr.empty()) return nestedErr;
 
 		string msgStr = ExtractNonEmptyJsonString(errNode["msg"]);
 		if (!msgStr.empty()) return msgStr;
@@ -3015,7 +3113,7 @@ string getErrorMessage(JsonValue root, bool allowTopLevelFallback = true)
 {
 	if (root.isObject())
 	{
-		string rootErr = ExtractErrorObjectMessage(root["error"]);
+		string rootErr = ExtractErrorDetailMessage(root["error"]);
 		if (!rootErr.empty()) return rootErr;
 
 		JsonValue choices = root["choices"];
@@ -3025,7 +3123,7 @@ string getErrorMessage(JsonValue root, bool allowTopLevelFallback = true)
 			{
 				JsonValue choice = choices[i];
 				if (!choice.isObject()) continue;
-				string choiceErr = ExtractErrorObjectMessage(choice["error"]);
+				string choiceErr = ExtractErrorDetailMessage(choice["error"]);
 				if (!choiceErr.empty()) return choiceErr;
 			}
 		}
@@ -4496,12 +4594,13 @@ string CleanTranslatedText(string ret, string dstLang = "", string originalText 
 	ret.replace("\r\n", "\n");
 	ret.replace("\r", "\n");
 	ret = TrimWhitespace(ret);
+	int origTripleBackticks = CountSubstr(originalText, "```");
 	for (int i = 0; i < 4; i++)
 	{
 		string prev = ret;
-		ret = StripMarkdownCodeFence(ret, dstLang);
+		if (CountSubstr(ret, "```") > origTripleBackticks) ret = StripMarkdownCodeFence(ret, dstLang);
 		ret = StripInstructionalPrefix(ret, dstLang, originalText);
-		ret = StripMarkdownCodeFence(ret, dstLang);
+		if (CountSubstr(ret, "```") > origTripleBackticks) ret = StripMarkdownCodeFence(ret, dstLang);
 		if (ret == prev) break;
 	}
 	while (ret.find("\n\n") >= 0) ret.replace("\n\n", "\n");

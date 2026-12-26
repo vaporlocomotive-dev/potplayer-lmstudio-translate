@@ -687,8 +687,12 @@ try {
 			catch {
 				$verifyError = $_.Exception.Message
 				try {
+					Assert-NoReparsePoint -Path $DestinationPath -Name "Destination path"
 					if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
 						$rollbackDestAttrs = [System.IO.File]::GetAttributes($DestinationPath)
+						if ((($rollbackDestAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($rollbackDestAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+							throw "Refusing to overwrite Hidden or System destination file during rollback: $DestinationPath"
+						}
 						if (($rollbackDestAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
 							[System.IO.File]::SetAttributes($DestinationPath, ($rollbackDestAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
 						}

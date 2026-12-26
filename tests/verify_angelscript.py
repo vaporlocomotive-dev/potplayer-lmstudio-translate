@@ -2710,89 +2710,103 @@ def run_static_checks(
         assert m is None, f"Bare .Trim() call found in .as source at offset {m.start()}: {m.group(0)!r}"
 
     def check_no_undeclared_identifiers() -> None:
-        # Catch undeclared local variables/assignments (which Python's transpiler
-        # previously allowed silently, but PotPlayer64.dll's AngelScript compiler rejects).
+        # Catch undeclared local variables/assignments, same-block redeclarations, and
+        # global forward references (which Python's transpiler previously allowed silently,
+        # but PotPlayer64.dll's AngelScript compiler rejects).
         known_globals = {g.name for g in globals_list}
-        undeclared: list[str] = []
+        issues: list[str] = []
 
-        def walk(node: Any, env: set[str], fname: str) -> None:
+        def walk(node: Any, env: set[str], block_declared: set[str], allowed_globals: set[str], fname: str) -> None:
             if node is None:
                 return
             if isinstance(node, Block):
                 sub = set(env)
+                sub_block: set[str] = set()
                 for st in node.stmts:
-                    walk(st, sub, fname)
+                    walk(st, sub, sub_block, allowed_globals, fname)
                 return
             if isinstance(node, VarDecl):
                 for vname, init in node.decls:
-                    walk(init, env, fname)
+                    walk(init, env, block_declared, allowed_globals, fname)
+                    if vname in block_declared:
+                        issues.append(f"{fname}: duplicate local '{vname}' in same block")
+                    block_declared.add(vname)
                     env.add(vname)
                 return
             if isinstance(node, IfStmt):
-                walk(node.cond, env, fname)
-                walk(node.then_branch, set(env), fname)
-                walk(node.else_branch, set(env), fname)
+                walk(node.cond, env, block_declared, allowed_globals, fname)
+                walk(node.then_branch, set(env), set(), allowed_globals, fname)
+                walk(node.else_branch, set(env), set(), allowed_globals, fname)
                 return
             if isinstance(node, WhileStmt):
-                walk(node.cond, env, fname)
-                walk(node.body, set(env), fname)
+                walk(node.cond, env, block_declared, allowed_globals, fname)
+                walk(node.body, set(env), set(), allowed_globals, fname)
                 return
             if isinstance(node, ForStmt):
                 sub = set(env)
-                walk(node.init, sub, fname)
-                walk(node.cond, sub, fname)
-                walk(node.step, sub, fname)
-                walk(node.body, sub, fname)
+                sub_block: set[str] = set()
+                walk(node.init, sub, sub_block, allowed_globals, fname)
+                walk(node.cond, sub, sub_block, allowed_globals, fname)
+                walk(node.step, sub, sub_block, allowed_globals, fname)
+                walk(node.body, sub, sub_block, allowed_globals, fname)
                 return
             if isinstance(node, ReturnStmt):
-                walk(node.expr, env, fname)
+                walk(node.expr, env, block_declared, allowed_globals, fname)
                 return
             if isinstance(node, ExprStmt):
-                walk(node.expr, env, fname)
+                walk(node.expr, env, block_declared, allowed_globals, fname)
                 return
             if isinstance(node, Ident):
-                if node.name not in env and node.name not in known_globals:
-                    undeclared.append(f"{fname}:L{node.line} '{node.name}'")
+                if node.name not in env and node.name not in allowed_globals:
+                    issues.append(f"{fname}:L{node.line} undeclared '{node.name}'")
                 return
             if isinstance(node, CallExpr):
                 for a in node.args:
-                    walk(a, env, fname)
+                    walk(a, env, block_declared, allowed_globals, fname)
                 return
             if isinstance(node, MethodCallExpr):
-                walk(node.obj, env, fname)
+                walk(node.obj, env, block_declared, allowed_globals, fname)
                 for a in node.args:
-                    walk(a, env, fname)
+                    walk(a, env, block_declared, allowed_globals, fname)
                 return
             if isinstance(node, UnaryOp):
-                walk(node.expr, env, fname)
+                walk(node.expr, env, block_declared, allowed_globals, fname)
             elif isinstance(node, BinaryOp):
-                walk(node.left, env, fname)
-                walk(node.right, env, fname)
+                walk(node.left, env, block_declared, allowed_globals, fname)
+                walk(node.right, env, block_declared, allowed_globals, fname)
             elif isinstance(node, TernaryOp):
-                walk(node.cond, env, fname)
-                walk(node.then_expr, env, fname)
-                walk(node.else_expr, env, fname)
+                walk(node.cond, env, block_declared, allowed_globals, fname)
+                walk(node.then_expr, env, block_declared, allowed_globals, fname)
+                walk(node.else_expr, env, block_declared, allowed_globals, fname)
             elif isinstance(node, AssignOp):
-                walk(node.target, env, fname)
-                walk(node.value, env, fname)
+                walk(node.target, env, block_declared, allowed_globals, fname)
+                walk(node.value, env, block_declared, allowed_globals, fname)
             elif isinstance(node, PostOp):
-                walk(node.target, env, fname)
+                walk(node.target, env, block_declared, allowed_globals, fname)
             elif isinstance(node, IndexExpr):
-                walk(node.obj, env, fname)
-                walk(node.index, env, fname)
+                walk(node.obj, env, block_declared, allowed_globals, fname)
+                walk(node.index, env, block_declared, allowed_globals, fname)
             elif isinstance(node, ArrayLit):
                 for it in node.items:
-                    walk(it, env, fname)
+                    walk(it, env, block_declared, allowed_globals, fname)
 
+        seen_globals: set[str] = set()
         for g in globals_list:
-            walk(g.init_expr, set(), f"<global {g.name}>")
+            walk(g.init_expr, set(), set(), seen_globals, f"<global {g.name}>")
+            seen_globals.add(g.name)
         for f in funcs_list:
             env = {p.name for p in f.params}
             for p in f.params:
-                walk(p.default_expr, set(), f.name)
-            walk(f.body, env, f.name)
+                walk(p.default_expr, set(), set(), known_globals, f.name)
+            if isinstance(f.body, Block):
+                fn_env = set(env)
+                fn_block = set(env)
+                for st in f.body.stmts:
+                    walk(st, fn_env, fn_block, known_globals, f.name)
+            else:
+                walk(f.body, env, set(env), known_globals, f.name)
 
-        assert not undeclared, f"Undeclared identifiers ({len(undeclared)}): {'; '.join(undeclared[:8])}"
+        assert not issues, f"Compile-safety identifier issues ({len(issues)}): {'; '.join(issues[:8])}"
 
     runner.check("UTF-8 with BOM (EF BB BF) and valid UTF-8", check_bom_and_utf8)
     runner.check("Pure CRLF line endings (0 bare LF, 0 bare CR)", check_pure_crlf)
@@ -4922,6 +4936,71 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         c_m6c = mod.call("CleanTranslatedText", s("Here is the translated text: Hurry!"), s("English"), s("急いで！")).to_str()
         assert c_m6c == "Hurry!", f"M6c: {c_m6c!r}"
 
+    def test_round85_audit_hardening():
+        # H1: findContentDepth skips non-visible reasoning/thinking/thought keys by substring.
+        for payload in (
+            '{"reasoning_text":{"content":"secret reasoning"}}',
+            '{"thinking_content":{"content":"secret thinking"}}',
+            '{"thought_process":{"content":"secret thought"}}',
+            '{"reasoning_summary":{"content":"leaked summary"}}',
+        ):
+            jv = JsonValue()
+            assert JsonReader().parse(s(payload), jv)
+            assert mod.call("findContent", jv).to_str() == "", f"H1 leaked: {payload}"
+
+        # H2: getErrorMessage handles array-shaped root["error"], choice["error"], nested detail arrays, and error.error.
+        for payload, expected in (
+            ('{"error":[{"message":"Rate limit exceeded"}]}', "Rate limit exceeded"),
+            ('{"error":["Invalid model"]}', "Invalid model"),
+            ('{"choices":[{"error":[{"message":"Content blocked"}]}]}', "Content blocked"),
+            ('{"detail":[["Nested detail error"]]}', "Nested detail error"),
+            ('{"error":{"error":{"message":"Double-nested error"}}}', "Double-nested error"),
+        ):
+            jv = JsonValue()
+            assert JsonReader().parse(s(payload), jv)
+            got = mod.call("getErrorMessage", jv).to_str()
+            assert got == expected, f"H2 {payload}: got {got!r}, expected {expected!r}"
+
+        # M1: RedactSecrets redacts non-Bearer authorization= and proxy-authorization= (unquoted & quoted).
+        for raw, expected in (
+            ("authorization=my_custom_secret", "authorization=[REDACTED]"),
+            ("proxy-authorization=my_proxy_secret", "proxy-authorization=[REDACTED]"),
+            ("authorization=Basic dXNlcjpwYXNz", "authorization=Basic [REDACTED]"),
+            ('"authorization"="my_secret"', '"authorization"="[REDACTED]"'),
+            ("'proxy-authorization'='Basic dXNlcjpwYXNz'", "'proxy-authorization'='Basic [REDACTED]'"),
+        ):
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"M1 {raw!r}: got {red!r}, expected {expected!r}"
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"M1 not idempotent: {red!r}"
+
+        # M2: CleanTranslatedText does not double-strip literal ```hello``` when outer fence is stripped.
+        nested_cleaned = mod.call("CleanTranslatedText", s("````\n```hello```\n````"), s("Korean"), s("```hello```")).to_str()
+        assert nested_cleaned == "```hello```", f"M2 nested fence: {nested_cleaned!r}"
+
+        # M3: FindAssEscapeStart protects \\\N (even preceding backslashes) and \N after closing HTML tag on Windows path,
+        # while still preserving Windows paths with {guid} and glued tags.
+        toks1, parts1 = ASArray(), ASArray()
+        ov1 = Box(False)
+        prot1 = mod.call("ProtectMarkup", s("a\\\\\\Nb"), toks1, parts1, ov1).to_str()
+        assert not ov1.v and parts1.size() == 1 and parts1[0].to_str() == "\\N", f"M3a: prot={prot1!r} parts={[p.to_str() for p in parts1._items]}"
+
+        toks2, parts2 = ASArray(), ASArray()
+        ov2 = Box(False)
+        prot2 = mod.call("ProtectMarkup", s("<i>C:\\dir</i>\\NNext"), toks2, parts2, ov2).to_str()
+        assert not ov2.v and parts2.size() == 3 and parts2[2].to_str() == "\\N", f"M3b: prot={prot2!r} parts={[p.to_str() for p in parts2._items]}"
+
+        toks3, parts3 = ASArray(), ASArray()
+        ov3 = Box(False)
+        prot3 = mod.call("ProtectMarkup", s("<i>C:\\New\\file</i>"), toks3, parts3, ov3).to_str()
+        assert not ov3.v and parts3.size() == 2 and "C:\\New\\file" in prot3, f"M3c: prot={prot3!r}"
+
+        # M4: Pre-existing misnested HTML in source (<b><i>Hello</b></i>) is accepted when model preserves all tags.
+        mod.reset()
+        mod.call("ServerLogin", s("http://127.0.0.1:1234"), s("model=test-m"))
+        mod.host.queue_response(200, '{"choices":[{"message":{"content":"__POT_TAG_A____POT_TAG_B__안녕__POT_TAG_C____POT_TAG_D__"},"finish_reason":"stop"}]}')
+        misnested_out = mod.call("Translate", s("<b><i>Hello</b></i>"), s("English"), s("Korean")).to_str()
+        assert misnested_out == "<b><i>안녕</b></i>", f"M4 misnested HTML rejected: {misnested_out!r} err={mod.get('last_error').to_str()!r}"
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
@@ -4954,6 +5033,7 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
     runner.check("Round 8 redaction (preserveAuthScheme, unclosed escapes, backslash-NL) & SSE O(N) track", test_round8_redaction_and_sse_hardening)
     runner.check("Round 8.4 non-redaction hardening (URL decode, %20 digits, HTTP 200 msg, last-match opts, fences, translator's note)", test_round84_non_redaction_hardening)
+    runner.check("Round 8.5 audit hardening (findContent reasoning, error arrays, auth=, nested fences, ASS path, misnested HTML)", test_round85_audit_hardening)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 
