@@ -2709,10 +2709,110 @@ def run_static_checks(
         m = re.search(r"\.Trim(?:Left|Right)?\s*\(\s*\)", source_text)
         assert m is None, f"Bare .Trim() call found in .as source at offset {m.start()}: {m.group(0)!r}"
 
+    def check_no_undeclared_identifiers() -> None:
+        # Catch undeclared local variables/assignments, same-block redeclarations, and
+        # global forward references (which Python's transpiler previously allowed silently,
+        # but PotPlayer64.dll's AngelScript compiler rejects).
+        known_globals = {g.name for g in globals_list}
+        issues: list[str] = []
+
+        def walk(node: Any, env: set[str], block_declared: set[str], allowed_globals: set[str], fname: str) -> None:
+            if node is None:
+                return
+            if isinstance(node, Block):
+                sub = set(env)
+                sub_block: set[str] = set()
+                for st in node.stmts:
+                    walk(st, sub, sub_block, allowed_globals, fname)
+                return
+            if isinstance(node, VarDecl):
+                for vname, init in node.decls:
+                    walk(init, env, block_declared, allowed_globals, fname)
+                    if vname in block_declared:
+                        issues.append(f"{fname}: duplicate local '{vname}' in same block")
+                    block_declared.add(vname)
+                    env.add(vname)
+                return
+            if isinstance(node, IfStmt):
+                walk(node.cond, env, block_declared, allowed_globals, fname)
+                walk(node.then_branch, set(env), set(), allowed_globals, fname)
+                walk(node.else_branch, set(env), set(), allowed_globals, fname)
+                return
+            if isinstance(node, WhileStmt):
+                walk(node.cond, env, block_declared, allowed_globals, fname)
+                walk(node.body, set(env), set(), allowed_globals, fname)
+                return
+            if isinstance(node, ForStmt):
+                sub = set(env)
+                sub_block: set[str] = set()
+                walk(node.init, sub, sub_block, allowed_globals, fname)
+                walk(node.cond, sub, sub_block, allowed_globals, fname)
+                walk(node.step, sub, sub_block, allowed_globals, fname)
+                walk(node.body, sub, sub_block, allowed_globals, fname)
+                return
+            if isinstance(node, ReturnStmt):
+                walk(node.expr, env, block_declared, allowed_globals, fname)
+                return
+            if isinstance(node, ExprStmt):
+                walk(node.expr, env, block_declared, allowed_globals, fname)
+                return
+            if isinstance(node, Ident):
+                if node.name not in env and node.name not in allowed_globals:
+                    issues.append(f"{fname}:L{node.line} undeclared '{node.name}'")
+                return
+            if isinstance(node, CallExpr):
+                for a in node.args:
+                    walk(a, env, block_declared, allowed_globals, fname)
+                return
+            if isinstance(node, MethodCallExpr):
+                walk(node.obj, env, block_declared, allowed_globals, fname)
+                for a in node.args:
+                    walk(a, env, block_declared, allowed_globals, fname)
+                return
+            if isinstance(node, UnaryOp):
+                walk(node.expr, env, block_declared, allowed_globals, fname)
+            elif isinstance(node, BinaryOp):
+                walk(node.left, env, block_declared, allowed_globals, fname)
+                walk(node.right, env, block_declared, allowed_globals, fname)
+            elif isinstance(node, TernaryOp):
+                walk(node.cond, env, block_declared, allowed_globals, fname)
+                walk(node.then_expr, env, block_declared, allowed_globals, fname)
+                walk(node.else_expr, env, block_declared, allowed_globals, fname)
+            elif isinstance(node, AssignOp):
+                walk(node.target, env, block_declared, allowed_globals, fname)
+                walk(node.value, env, block_declared, allowed_globals, fname)
+            elif isinstance(node, PostOp):
+                walk(node.target, env, block_declared, allowed_globals, fname)
+            elif isinstance(node, IndexExpr):
+                walk(node.obj, env, block_declared, allowed_globals, fname)
+                walk(node.index, env, block_declared, allowed_globals, fname)
+            elif isinstance(node, ArrayLit):
+                for it in node.items:
+                    walk(it, env, block_declared, allowed_globals, fname)
+
+        seen_globals: set[str] = set()
+        for g in globals_list:
+            walk(g.init_expr, set(), set(), seen_globals, f"<global {g.name}>")
+            seen_globals.add(g.name)
+        for f in funcs_list:
+            env = {p.name for p in f.params}
+            for p in f.params:
+                walk(p.default_expr, set(), set(), known_globals, f.name)
+            if isinstance(f.body, Block):
+                fn_env = set(env)
+                fn_block = set(env)
+                for st in f.body.stmts:
+                    walk(st, fn_env, fn_block, known_globals, f.name)
+            else:
+                walk(f.body, env, set(env), known_globals, f.name)
+
+        assert not issues, f"Compile-safety identifier issues ({len(issues)}): {'; '.join(issues[:8])}"
+
     runner.check("UTF-8 with BOM (EF BB BF) and valid UTF-8", check_bom_and_utf8)
     runner.check("Pure CRLF line endings (0 bare LF, 0 bare CR)", check_pure_crlf)
     runner.check("Zero forbidden APIs (.MakeLower, uint8, .resize, .removeLast)", check_forbidden_apis)
     runner.check("Zero bare .Trim() calls (PotPlayer64.dll space-only default quirk)", check_no_bare_trim)
+    runner.check("Zero undeclared local identifiers/assignments (PotPlayer64.dll compile safety)", check_no_undeclared_identifiers)
     runner.check("Lexer-aware balanced {}, (), []", check_balanced_delimiters)
     runner.check("Zero string indexing (s[i] on string variables)", check_no_string_indexing)
     runner.check("All required PotPlayer API callbacks and signatures", check_potplayer_callbacks)
@@ -4506,6 +4606,401 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         # Case-insensitive code-fence language tag matching dstLang (e.g. ```KO with Korean) is stripped cleanly.
         assert mod.call("StripMarkdownCodeFence", s("```KO\n안녕\n```"), s("Korean")).to_str() == "안녕"
 
+    def test_round8_redaction_and_sse_hardening():
+        mod.reset()
+        # R8-H1: preserveAuthScheme on colon and '=' secret keys prevents Bearer/Basic token leaks.
+        r8_cases = [
+            ("x-api-key: Bearer supersecret123", "x-api-key: Bearer [REDACTED]", ["supersecret123"]),
+            ("token: Basic dXNlcjpwYXNz", "token: Basic [REDACTED]", ["dXNlcjpwYXNz"]),
+            ("x-api-key=Bearer supersecret123", "x-api-key=Bearer [REDACTED]", ["supersecret123"]),
+            ('{"token": "Bearer abc=def=="}', '{"token": "Bearer [REDACTED]"}', ["abc=def=="]),
+            ('{"error": "x-api-key: Bearer \\"my secret with spaces\\""}', '{"error": "x-api-key: Bearer \\"[REDACTED]\\""}', ["my secret with spaces"]),
+            ('{"error": "Bearer abc=def=="}', '{"error": "Bearer [REDACTED]"}', ["abc=def=="]),
+            ('Bearer token = "my secret"', 'Bearer [REDACTED] = "[REDACTED]"', ["my secret"]),
+            ("Cookie: sid=abc}; next=xyz>1]2", "Cookie: [REDACTED]", ["abc", "xyz"]),
+        ]
+        for raw, expected, forbidden in r8_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red, f"Secret {secret!r} leaked in {red!r}"
+            red2 = mod.call("RedactSecrets", s(red)).to_str()
+            assert red2 == red, f"RedactSecrets not idempotent: {red!r} -> {red2!r}"
+
+        # R8-H2: Unclosed escaped quotes inside JSON strings must stop at unescaped closing quote.
+        unclosed_dq = '{"err": "Bearer \\"mysecret", "ok": "visible"}'
+        red_dq = mod.call("RedactSecrets", s(unclosed_dq)).to_str()
+        assert red_dq == '{"err": "Bearer \\"[REDACTED]", "ok": "visible"}', f"Unexpected unclosed \\\" redaction: {red_dq!r}"
+        assert "mysecret" not in red_dq and '"ok": "visible"' in red_dq
+
+        unclosed_sq = "{'err': 'Bearer \\'mysecret', 'ok': 'visible'}"
+        red_sq = mod.call("RedactSecrets", s(unclosed_sq)).to_str()
+        assert red_sq == "{'err': 'Bearer \\'[REDACTED]', 'ok': 'visible'}", f"Unexpected unclosed \\' redaction: {red_sq!r}"
+        assert "mysecret" not in red_sq and "'ok': 'visible'" in red_sq
+
+        # R8-H3: Backslash before CR/LF must not skip newline reset in quoteScanPos or quoted value scans.
+        bs_nl_dq = '"foo\\\nCookie: sid="a"; next=secret123'
+        red_bs_dq = mod.call("RedactSecrets", s(bs_nl_dq)).to_str()
+        assert "secret123" not in red_bs_dq, f"Cookie secret leaked after trailing backslash newline: {red_bs_dq!r}"
+        assert red_bs_dq == '"foo\\\nCookie: [REDACTED]'
+
+        bs_crlf_sq = "'foo\\\r\nCookie: sid='a'; next=secret456"
+        red_bs_sq = mod.call("RedactSecrets", s(bs_crlf_sq)).to_str()
+        assert "secret456" not in red_bs_sq, f"Cookie secret leaked after trailing backslash CRLF: {red_bs_sq!r}"
+        assert red_bs_sq == "'foo\\\r\nCookie: [REDACTED]"
+
+        bs_nl_val = 'token: "abc\\\nvisible_next_line'
+        red_bs_val = mod.call("RedactSecrets", s(bs_nl_val)).to_str()
+        assert "abc" not in red_bs_val and "visible_next_line" in red_bs_val, f"Unexpected newline swallow: {red_bs_val!r}"
+
+        # R8-M1: UpdateSseJsonTrack single-line O(N) cached find() on pathological escaped-quote/brace line.
+        big_str = '\\"' * 1500
+        sse_ok = f'data: {{"pad":"{big_str}","choices":[{{"delta":{{"content":"OK"}}}}]}}\n\ndata: [DONE]\n\n'
+        content_out = s("")
+        err_out = s("")
+        t0 = time.perf_counter()
+        ok = mod.call("TryParseSseResponse", s(sse_ok), False, 200, content_out, err_out)
+        elapsed = time.perf_counter() - t0
+        assert ok is True and content_out.to_str() == "OK" and err_out.to_str() == ""
+        assert elapsed < 0.5, f"Pathological single-line SSE took {elapsed:.3f}s (expected < 0.5s)"
+
+        # Single-line pathological unclosed JSON followed by second chunk should stay fast and not leak/crash.
+        sse_bad = 'data: {"pad":"' + ('\\"' * 1500) + '\ndata: still_unclosed\n\n'
+        content_bad = s("")
+        err_bad = s("")
+        t1 = time.perf_counter()
+        ok_bad = mod.call("TryParseSseResponse", s(sse_bad), False, 200, content_bad, err_bad)
+        elapsed_bad = time.perf_counter() - t1
+        assert ok_bad is False
+        assert elapsed_bad < 0.5, f"Malformed single-line SSE took {elapsed_bad:.3f}s (expected < 0.5s)"
+
+        # R8-H4 (Gemini Helium High audit): even-backslash quoted keys, control-char / JSON-escaped boundaries,
+        # repeated key token, non-auth password/secret keys, and <think ...> attribute/whitespace open tags.
+        audit_cases = [
+            ('\\\\"token\\\\": "secret123"', '\\\\"token\\\\": "[REDACTED]"', ["secret123"]),
+            ('foo \\\\"token\\\\": "secret123"', 'foo \\\\"token\\\\": "[REDACTED]"', ["secret123"]),
+            ("err\x01Cookie: sid=a; csrf=secret123", "err\x01Cookie: [REDACTED]", ["secret123"]),
+            ("err\x01token=secret123", "err\x01token=[REDACTED]", ["secret123"]),
+            ("err\x01Bearer secret123", "err\x01Bearer [REDACTED]", ["secret123"]),
+            ('"foo\\\x01Cookie: sid="a"; next=secret123', '"foo\\\x01Cookie: [REDACTED]', ["secret123"]),
+            ('{"err":"line1\\ntoken=secret123"}', '{"err":"line1\\ntoken=[REDACTED]"}', ["secret123"]),
+            ('{"err":"line1\\nCookie: sid=a; csrf=secret123"}', '{"err":"line1\\nCookie: [REDACTED]"}', ["secret123"]),
+            ('{"err":"line1\\nBearer secret123"}', '{"err":"line1\\nBearer [REDACTED]"}', ["secret123"]),
+            ("token: token: secret123", "token: token: [REDACTED]", ["secret123"]),
+            ('{"error": "token: token: secret123"}', '{"error": "token: token: [REDACTED]"}', ["secret123"]),
+            (("token: " * 200) + "secret123", ("token: " * 200) + "[REDACTED]", ["secret123"]),
+            ('password: "basic supersecret123"', 'password: "[REDACTED]"', ["basic", "supersecret123"]),
+            ('secret: "oauth mysecret"', 'secret: "[REDACTED]"', ["oauth", "mysecret"]),
+            ('client_secret="bearer topsecret"', 'client_secret="[REDACTED]"', ["bearer", "topsecret"]),
+        ]
+        for raw, expected, forbidden in audit_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red, f"Secret {secret!r} leaked in {red!r}"
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"Not idempotent: {red!r}"
+
+        # Even preceding backslashes before 'n' in JSON string must NOT be treated as \n boundary.
+        even_bs_n = '{"err":"line1\\\\ntoken=keep"}'
+        assert mod.call("RedactSecrets", s(even_bs_n)).to_str() == even_bs_n
+
+        # StripThinkingBlocks must strip <think ...> / <thought ...> with spaces/attrs while preserving visible text,
+        # and still reject unclosed attribute thinking tags via ContainsThinkingTag.
+        for inp, expected in [
+            ("Hello<think >reasoning</think>World", "HelloWorld"),
+            ('Hello<think id="1">reasoning</think>World', "HelloWorld"),
+            ("Hello<thought >reasoning</thought>World", "HelloWorld"),
+            ('<think type="x">secret reasoning</think>안녕', "안녕"),
+            ('<thought lang="en">hmm</thought>안녕', "안녕"),
+        ]:
+            stripped = mod.call("StripThinkingBlocks", s(inp)).to_str()
+            assert stripped == expected, f"StripThinkingBlocks({inp!r}) = {stripped!r}, expected {expected!r}"
+            assert mod.call("ContainsThinkingTag", s(stripped)) is False
+
+        unclosed_attr = 'Hello<think id="1">unclosed reasoning'
+        assert mod.call("StripThinkingBlocks", s(unclosed_attr)).to_str() == unclosed_attr
+        assert mod.call("ContainsThinkingTag", s(unclosed_attr)) is True
+
+        # R8.2: full-header closeQuote.length()==2 unescaped quote stop + matching closeQuote==openQuote leak fix.
+        full_hdr_cases = [
+            ('log: \\"authorization: Bearer secret123", "next": "ok"', 'log: \\"authorization: Bearer [REDACTED]", "next": "ok"', ["secret123"]),
+            ("log: \\'authorization: Bearer secret123', 'next': 'ok'", "log: \\'authorization: Bearer [REDACTED]', 'next': 'ok'", ["secret123"]),
+            ('log: \\"cookie: sid=abc; x=1", "next": "ok"', 'log: \\"cookie: [REDACTED]", "next": "ok"', ["sid=abc"]),
+            ('\\"cookie: \\"sid=secret123\\"', '\\"cookie: \\"[REDACTED]\\"', ["secret123"]),
+            ('\\"authorization: Basic \\"dXNlcjpwYXNz\\"', '\\"authorization: Basic \\"[REDACTED]\\"', ["dXNlcjpwYXNz"]),
+            ('log: \\"cookie: "sid=secret123", "next": "ok"', 'log: \\"cookie: "[REDACTED]", "next": "ok"', ["secret123"]),
+            ('log: \\"cookie: "sid=secret123"\\"', 'log: \\"cookie: "[REDACTED]"\\"', ["secret123"]),
+            ('\\"authorization: Basic "dXNlcjpwYXNz"', '\\"authorization: Basic "[REDACTED]"', ["dXNlcjpwYXNz"]),
+            ('\\"authorization: Basic "dXNlcjpwYXNz"\\"', '\\"authorization: Basic "[REDACTED]"\\"', ["dXNlcjpwYXNz"]),
+            ('log: \\"authorization: Basic "dXNlcjpwYXNz", "next": "ok"', 'log: \\"authorization: Basic "[REDACTED]", "next": "ok"', ["dXNlcjpwYXNz"]),
+        ]
+        for raw, expected, forbidden in full_hdr_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red
+            assert mod.call("RedactSecrets", s(red)).to_str() == red
+
+        # R8.2: leading \ / \\ before unquoted secrets (without corrupting valid JSON escapes or closing quotes).
+        bs_cases = [
+            ("token: \\\\secret123", "token: \\\\[REDACTED]", ["secret123"]),
+            ("token: \\secret123", "token: \\[REDACTED]", ["secret123"]),
+            ("x-api-key: Bearer \\\\secret123", "x-api-key: Bearer \\\\[REDACTED]", ["secret123"]),
+            ("x-api-key: Bearer \\secret123", "x-api-key: Bearer \\[REDACTED]", ["secret123"]),
+            ('{"error": "x-api-key: Bearer \\\\\\"mysecret\\\\\\""}', '{"error": "x-api-key: Bearer \\\\\\"[REDACTED]"}', ["mysecret"]),
+        ]
+        for raw, expected, forbidden in bs_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red
+            assert mod.call("RedactSecrets", s(red)).to_str() == red
+
+        # Valid JSON with \n or trailing \\ before closing " must remain uncorrupted.
+        for safe_json in [
+            '{"error": "Invalid token: \\nPlease retry"}',
+            '{"error": "bad token: \\\\", "next": "ok"}',
+        ]:
+            assert mod.call("RedactSecrets", s(safe_json)).to_str() == safe_json
+
+        # R8.2: Windows paths glued to ASS overrides or HTML tags must not be split on \N/\n/\h.
+        for path_sub in [
+            "{\\an8}C:\\New\\file",
+            "{\\an8} C:\\New\\file",
+            "{\\an8}C:\\net\\home",
+            "{\\an8}\\\\server\\new\\home",
+            "<i>C:\\New\\file</i>",
+        ]:
+            toks_p = ASArray()
+            parts_p = ASArray()
+            ov_p = Box(False)
+            prot_p = mod.call("ProtectMarkup", s(path_sub), toks_p, parts_p, ov_p).to_str()
+            assert ov_p.v is False
+            assert "C:\\New\\file" in prot_p or "C:\\net\\home" in prot_p or "\\\\server\\new\\home" in prot_p, (
+                f"Windows path corrupted by ProtectMarkup({path_sub!r}) -> {prot_p!r}"
+            )
+            assert mod.call("RestoreMarkup", s(prot_p), toks_p, parts_p).to_str() == path_sub
+
+        # Legitimate ASS escapes with overrides must still be protected.
+        toks_a = ASArray()
+        parts_a = ASArray()
+        ov_a = Box(False)
+        prot_a = mod.call("ProtectMarkup", s("{\\an8}Hello\\NWorld\\nLine\\hSpace"), toks_a, parts_a, ov_a).to_str()
+        assert "\\N" not in prot_a and "\\n" not in prot_a and "\\h" not in prot_a
+        assert mod.call("RestoreMarkup", s(prot_a), toks_a, parts_a).to_str() == "{\\an8}Hello\\NWorld\\nLine\\hSpace"
+
+        # R8.2: NormalizeBaseUrl must reject 2048-char URL that would become 2049 chars with trailing '/'.
+        url_2048 = "http://example.com/" + ("a" * (2048 - len("http://example.com/")))
+        assert len(url_2048) == 2048
+        assert mod.call("NormalizeBaseUrl", s(url_2048)).to_str() == ""
+        url_2047 = "http://example.com/" + ("a" * (2047 - len("http://example.com/")))
+        assert len(mod.call("NormalizeBaseUrl", s(url_2047)).to_str()) == 2048
+
+        # R8.3: Backtick-quoted secret keys/values (PR #11 parity) + cookie=/set-cookie=/bearer:/bearer= rules.
+        r83_cases = [
+            ("api_key: `SECRETVAL123`", "api_key: `[REDACTED]`", ["SECRETVAL123"]),
+            ("api_key=`SECRETVAL123`", "api_key=`[REDACTED]`", ["SECRETVAL123"]),
+            ("token: `SECRETVAL123`", "token: `[REDACTED]`", ["SECRETVAL123"]),
+            ("token=`SECRETVAL123`", "token=`[REDACTED]`", ["SECRETVAL123"]),
+            ("password: `SECRETVAL123`", "password: `[REDACTED]`", ["SECRETVAL123"]),
+            ("secret=`SECRETVAL123`", "secret=`[REDACTED]`", ["SECRETVAL123"]),
+            ("x-api-key: `SECRETVAL123`", "x-api-key: `[REDACTED]`", ["SECRETVAL123"]),
+            ("Bearer `SECRETVAL123`", "Bearer `[REDACTED]`", ["SECRETVAL123"]),
+            ("Bearer `dXNlcjpwYXNzMTIzNA==`", "Bearer `[REDACTED]`", ["dXNlcjpwYXNzMTIzNA=="]),
+            ("Authorization: Bearer `SECRETVAL123`", "Authorization: Bearer [REDACTED]", ["SECRETVAL123"]),
+            ("Authorization: `Bearer SECRETVAL123`", "Authorization: [REDACTED]", ["SECRETVAL123"]),
+            ("`api_key`: `SECRETVAL123`", "`api_key`: `[REDACTED]`", ["SECRETVAL123"]),
+            ("`token` = `SECRETVAL123`", "`token` = `[REDACTED]`", ["SECRETVAL123"]),
+            ("`api_key`: SECRETVAL123", "`api_key`: [REDACTED]", ["SECRETVAL123"]),
+            ("`Authorization`: `Basic SECRETVAL123`", "`Authorization`: [REDACTED]", ["SECRETVAL123"]),
+            ("`Authorization`: Basic SECRETVAL123", "`Authorization`: Basic [REDACTED]", ["SECRETVAL123"]),
+            ("`Cookie`: `sid=SECRETVAL123; a=1`", "`Cookie`: [REDACTED]", ["SECRETVAL123"]),
+            ('{"err": "api_key: `SECRETVAL123`"}', '{"err": "api_key: `[REDACTED]`"}', ["SECRETVAL123"]),
+            ("api_key: `SECRETVAL123", "api_key: `[REDACTED]", ["SECRETVAL123"]),
+            ("api_key: `secret with spaces`", "api_key: `[REDACTED]`", ["secret with spaces"]),
+            ("cookie=sid_secret_123&ok=1", "cookie=[REDACTED]&ok=1", ["sid_secret_123"]),
+            ('set-cookie="sid=secret_456; Path=/"', 'set-cookie="[REDACTED]"', ["secret_456"]),
+            ("bearer: tok_yaml_789", "bearer: [REDACTED]", ["tok_yaml_789"]),
+            ('{"bearer": "tok_json_012"}', '{"bearer": "[REDACTED]"}', ["tok_json_012"]),
+            ("bearer=tok_query_345&x=1", "bearer=[REDACTED]&x=1", ["tok_query_345"]),
+            ("bearer: Bearer SECRET123", "bearer: Bearer [REDACTED]", ["SECRET123"]),
+            ("bearer=Bearer SECRET123", "bearer=Bearer [REDACTED]", ["SECRET123"]),
+            ("bearer: Basic SECRET123", "bearer: Basic [REDACTED]", ["SECRET123"]),
+            ("api_key: `foo\\` token=`SECRET2`", "api_key: `[REDACTED]` token=`[REDACTED]`", ["foo", "SECRET2"]),
+            ("api_key: `C:\\path\\` token: `SECRET2`", "api_key: `[REDACTED]` token: `[REDACTED]`", ["path", "SECRET2"]),
+        ]
+        for raw, expected, forbidden in r83_cases:
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"RedactSecrets({raw!r}) = {red!r}, expected {expected!r}"
+            for secret in forbidden:
+                assert secret not in red
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"Not idempotent: {red!r}"
+
+        # SSE error event carrying a backtick-quoted secret must also be redacted.
+        sse_bt = "event: error\ndata: api_key: `SECRETVAL123`\n\n"
+        sse_bt_c = s("")
+        sse_bt_e = s("")
+        assert mod.call("TryParseSseResponse", s(sse_bt), False, 200, sse_bt_c, sse_bt_e) is True
+        assert sse_bt_e.to_str() == "API error: api_key: `[REDACTED]`"
+
+    def test_round84_non_redaction_hardening():
+        # M1: DecodeCommonUrlEscapesOutsideHttpUrls must not corrupt http/https URLs when decoding surrounding text.
+        orig_url = "Visit https://example.com/a%20b?x=1%262&p=%2520 now"
+        ret_url = "Visit https://example.com/a%20b?x=1%262&p=%2520 now%20please"
+        cleaned_url = mod.call("CleanTranslatedText", s(ret_url), s("Korean"), s(orig_url)).to_str()
+        assert cleaned_url == "Visit https://example.com/a%20b?x=1%262&p=%2520 now please", (
+            f"URL was corrupted during URL-escape cleanup: {cleaned_url!r}"
+        )
+
+        # M2: Digit-adjacent %20 must not corrupt numeric/percentage output (50%20%, 50%2024),
+        # while still decoding genuine digit+word URL escapes (50%20off, 50%20__POT_TAG_A__off).
+        c_m2a = mod.call("CleanTranslatedText", s("50%20%"), s("English"), s("50％ と 20％")).to_str()
+        assert c_m2a == "50%20%", f"M2a: {c_m2a!r}"
+        c_m2b = mod.call("CleanTranslatedText", s("50%2024"), s("English"), s("50% 2000")).to_str()
+        assert c_m2b == "50%2024", f"M2b: {c_m2b!r}"
+        c_m2c = mod.call("CleanTranslatedText", s("50%20off"), s("English"), s("50% 할인")).to_str()
+        assert c_m2c == "50 off", f"M2c: {c_m2c!r}"
+        assert mod.call("IsLikelyUrlEncodedOutput", s("50%20__POT_TAG_A__off"), s("50% <i>할인</i>")) is True, "M2d"
+        assert mod.call("IsLikelyUrlEncodedOutput", s("50%20__POT_TAG_0__off"), s("50% <i>할인</i>")) is True, "M2e"
+        assert mod.call("IsLikelyUrlEncodedOutput", s("50%20__POT_TAG_A__%"), s("50% <i>20%</i>")) is False, "M2f"
+
+        # M3: HTTP 200 responses with valid choices content + top-level message/msg/detail must succeed,
+        # while HTTP 200 without choices content (or with explicit error object) still reports API error.
+        mod.reset()
+        mod.call("ServerLogin", s("http://127.0.0.1:1234"), s("model=test-m"))
+        ok_with_msg = '{"choices":[{"message":{"content":"안녕하세요"},"finish_reason":"stop"}],"message":"ok"}'
+        mod.host.queue_response(200, ok_with_msg)
+        r_m3a = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hello")).to_str()
+        assert r_m3a == "안녕하세요", f"M3a: {r_m3a!r} err={mod.get('last_error').to_str()!r}"
+
+        ok_with_detail = '{"choices":[{"message":{"content":"반갑습니다"},"finish_reason":"stop"}],"detail":"deprecated"}'
+        mod.host.queue_response(200, ok_with_detail)
+        r_m3b = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Nice to meet you")).to_str()
+        assert r_m3b == "반갑습니다", f"M3b: {r_m3b!r} err={mod.get('last_error').to_str()!r}"
+
+        err_no_choices = '{"detail":"Model not loaded"}'
+        mod.host.queue_response(200, err_no_choices)
+        r_m3c = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hi")).to_str()
+        assert r_m3c == "", f"M3c: {r_m3c!r}"
+        assert mod.get("last_error").to_str() == "API error: Model not loaded", f"M3c err={mod.get('last_error').to_str()!r}"
+
+        err_ws_choice = '{"choices":[{"message":{"content":"   "}}],"detail":"blank output"}'
+        mod.host.queue_response(200, err_ws_choice)
+        r_m3c2 = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hi")).to_str()
+        assert r_m3c2 == "", f"M3c2: {r_m3c2!r}"
+        assert mod.get("last_error").to_str() == "API error: blank output", f"M3c2 err={mod.get('last_error').to_str()!r}"
+
+        err_explicit = '{"choices":[{"message":{"content":"ignored"}}],"error":{"message":"quota exceeded"}}'
+        mod.host.queue_response(200, err_explicit)
+        r_m3d = mod.call("SendTranslationRequest", s("http://127.0.0.1:1234/"), s("Content-Type: application/json\r\n"), s("sys"), s("Hi")).to_str()
+        assert r_m3d == "", f"M3d: {r_m3d!r}"
+        assert mod.get("last_error").to_str() == "API error: quota exceeded", f"M3d err={mod.get('last_error').to_str()!r}"
+
+        sse_ok_msg = (
+            'data: {"choices":[{"delta":{"role":"assistant"}}],"message":"ok"}\n\n'
+            'data: {"choices":[{"delta":{"content":"안녕"}}],"message":"ok"}\n\n'
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"message":"ok"}\n\n'
+            'data: [DONE]\n\n'
+        )
+        sse_c = s("")
+        sse_e = s("")
+        assert mod.call("TryParseSseResponse", s(sse_ok_msg), False, 200, sse_c, sse_e) is True, "M3e parse"
+        assert sse_c.to_str() == "안녕" and sse_e.to_str() == "", f"M3e: c={sse_c.to_str()!r} e={sse_e.to_str()!r}"
+
+        sse_err_empty_choices = 'data: {"choices":[],"detail":"stream aborted"}\n\n'
+        sse_c2 = s("")
+        sse_e2 = s("")
+        assert mod.call("TryParseSseResponse", s(sse_err_empty_choices), False, 200, sse_c2, sse_e2) is True, "M3f parse"
+        assert sse_c2.to_str() == "" and sse_e2.to_str() == "API error: stream aborted", f"M3f: c={sse_c2.to_str()!r} e={sse_e2.to_str()!r}"
+
+        # M4: GetOptionValue & ServerLogin use last-match-wins for duplicate option keys.
+        assert mod.call("GetOptionValue", s("key=;key=sk-real"), s("key")).to_str() == "sk-real", "M4a"
+        assert mod.call("GetOptionValue", s("model=old;model=new"), s("model")).to_str() == "new", "M4b"
+        assert mod.call("GetOptionValue", s("key=sk-old;key="), s("key")).to_str() == "", "M4c"
+        mod.reset()
+        assert mod.call("ServerLogin", s("http://127.0.0.1:1234"), s("key=;key=sk-real;model=old;model=new")).to_str() == "200 ok", "M4d"
+        assert mod.get("api_key").to_str() == "sk-real", "M4e"
+        assert mod.get("runtime_model").to_str() == "new", "M4f"
+
+        # M5: HasInstructionalWrapper allows literal triple backticks that already exist in originalText,
+        # while still rejecting added code-fence wrappers.
+        assert mod.call("HasInstructionalWrapper", s("여기서 ```ls```를 사용하세요"), s("Korean"), s("Use ```ls``` here")) is False, "M5a"
+        assert mod.call("HasInstructionalWrapper", s("```\n여기서 ls를 사용하세요\n```"), s("Korean"), s("Use ls here")) is True, "M5b"
+
+        # M6: FindHereIsWrapperEnd must not strip "Here is the translator's note: Hurry!" under English safeguard,
+        # while still stripping "Here is the translation: Hurry!" and "Here is the translated text: Hurry!".
+        c_m6a = mod.call("CleanTranslatedText", s("Here is the translator's note: Hurry!"), s("English"), s("翻訳者のメモ: 急いで！")).to_str()
+        assert c_m6a == "Here is the translator's note: Hurry!", f"M6a: {c_m6a!r}"
+        c_m6b = mod.call("CleanTranslatedText", s("Here is the translation: Hurry!"), s("English"), s("急いで！")).to_str()
+        assert c_m6b == "Hurry!", f"M6b: {c_m6b!r}"
+        c_m6c = mod.call("CleanTranslatedText", s("Here is the translated text: Hurry!"), s("English"), s("急いで！")).to_str()
+        assert c_m6c == "Hurry!", f"M6c: {c_m6c!r}"
+
+    def test_round85_audit_hardening():
+        # H1: findContentDepth skips non-visible reasoning/thinking/thought keys by substring.
+        for payload in (
+            '{"reasoning_text":{"content":"secret reasoning"}}',
+            '{"thinking_content":{"content":"secret thinking"}}',
+            '{"thought_process":{"content":"secret thought"}}',
+            '{"reasoning_summary":{"content":"leaked summary"}}',
+        ):
+            jv = JsonValue()
+            assert JsonReader().parse(s(payload), jv)
+            assert mod.call("findContent", jv).to_str() == "", f"H1 leaked: {payload}"
+
+        # H2: getErrorMessage handles array-shaped root["error"], choice["error"], nested detail arrays, and error.error.
+        for payload, expected in (
+            ('{"error":[{"message":"Rate limit exceeded"}]}', "Rate limit exceeded"),
+            ('{"error":["Invalid model"]}', "Invalid model"),
+            ('{"choices":[{"error":[{"message":"Content blocked"}]}]}', "Content blocked"),
+            ('{"detail":[["Nested detail error"]]}', "Nested detail error"),
+            ('{"error":{"error":{"message":"Double-nested error"}}}', "Double-nested error"),
+        ):
+            jv = JsonValue()
+            assert JsonReader().parse(s(payload), jv)
+            got = mod.call("getErrorMessage", jv).to_str()
+            assert got == expected, f"H2 {payload}: got {got!r}, expected {expected!r}"
+
+        # M1: RedactSecrets redacts non-Bearer authorization= and proxy-authorization= (unquoted & quoted).
+        for raw, expected in (
+            ("authorization=my_custom_secret", "authorization=[REDACTED]"),
+            ("proxy-authorization=my_proxy_secret", "proxy-authorization=[REDACTED]"),
+            ("authorization=Basic dXNlcjpwYXNz", "authorization=Basic [REDACTED]"),
+            ('"authorization"="my_secret"', '"authorization"="[REDACTED]"'),
+            ("'proxy-authorization'='Basic dXNlcjpwYXNz'", "'proxy-authorization'='Basic [REDACTED]'"),
+        ):
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"M1 {raw!r}: got {red!r}, expected {expected!r}"
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"M1 not idempotent: {red!r}"
+
+        # M2: CleanTranslatedText does not double-strip literal ```hello``` when outer fence is stripped.
+        nested_cleaned = mod.call("CleanTranslatedText", s("````\n```hello```\n````"), s("Korean"), s("```hello```")).to_str()
+        assert nested_cleaned == "```hello```", f"M2 nested fence: {nested_cleaned!r}"
+
+        # M3: FindAssEscapeStart protects \\\N (even preceding backslashes) and \N after closing HTML tag on Windows path,
+        # while still preserving Windows paths with {guid} and glued tags.
+        toks1, parts1 = ASArray(), ASArray()
+        ov1 = Box(False)
+        prot1 = mod.call("ProtectMarkup", s("a\\\\\\Nb"), toks1, parts1, ov1).to_str()
+        assert not ov1.v and parts1.size() == 1 and parts1[0].to_str() == "\\N", f"M3a: prot={prot1!r} parts={[p.to_str() for p in parts1._items]}"
+
+        toks2, parts2 = ASArray(), ASArray()
+        ov2 = Box(False)
+        prot2 = mod.call("ProtectMarkup", s("<i>C:\\dir</i>\\NNext"), toks2, parts2, ov2).to_str()
+        assert not ov2.v and parts2.size() == 3 and parts2[2].to_str() == "\\N", f"M3b: prot={prot2!r} parts={[p.to_str() for p in parts2._items]}"
+
+        toks3, parts3 = ASArray(), ASArray()
+        ov3 = Box(False)
+        prot3 = mod.call("ProtectMarkup", s("<i>C:\\New\\file</i>"), toks3, parts3, ov3).to_str()
+        assert not ov3.v and parts3.size() == 2 and "C:\\New\\file" in prot3, f"M3c: prot={prot3!r}"
+
+        # M4: Pre-existing misnested HTML in source (<b><i>Hello</b></i>) is accepted when model preserves all tags.
+        mod.reset()
+        mod.call("ServerLogin", s("http://127.0.0.1:1234"), s("model=test-m"))
+        mod.host.queue_response(200, '{"choices":[{"message":{"content":"__POT_TAG_A____POT_TAG_B__안녕__POT_TAG_C____POT_TAG_D__"},"finish_reason":"stop"}]}')
+        misnested_out = mod.call("Translate", s("<b><i>Hello</b></i>"), s("English"), s("Korean")).to_str()
+        assert misnested_out == "<b><i>안녕</b></i>", f"M4 misnested HTML rejected: {misnested_out!r} err={mod.get('last_error').to_str()!r}"
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
@@ -4536,6 +5031,9 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
     runner.check("Round 7 M3 bridged %20 across tokens & colons/semicolons", test_round7_m3_bridged_percent20_tokens_and_colons)
     runner.check("Round 7 M4 LIFO HTML, uint64 errors, nested detail, URL segments, br tags, last_error, fences", test_round7_m4_hardening_regressions)
     runner.check("Round 7 crossed markup pairs & extended URL escape detection/decoding", test_round7_crossed_markup_and_extended_url_escapes)
+    runner.check("Round 8 redaction (preserveAuthScheme, unclosed escapes, backslash-NL) & SSE O(N) track", test_round8_redaction_and_sse_hardening)
+    runner.check("Round 8.4 non-redaction hardening (URL decode, %20 digits, HTTP 200 msg, last-match opts, fences, translator's note)", test_round84_non_redaction_hardening)
+    runner.check("Round 8.5 audit hardening (findContent reasoning, error arrays, auth=, nested fences, ASS path, misnested HTML)", test_round85_audit_hardening)
     runner.check("PutCachedTranslation 16384-byte limit & ClearCache lockstep", test_cache_limits_and_clear)
 
 
