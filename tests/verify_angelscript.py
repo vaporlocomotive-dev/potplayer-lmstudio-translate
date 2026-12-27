@@ -5001,6 +5001,71 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
         misnested_out = mod.call("Translate", s("<b><i>Hello</b></i>"), s("English"), s("Korean")).to_str()
         assert misnested_out == "<b><i>안녕</b></i>", f"M4 misnested HTML rejected: {misnested_out!r} err={mod.get('last_error').to_str()!r}"
 
+        # Round 8.5 follow-up 1: shared visitedNodes=2000 budget in recursive error extraction.
+        wide_budget_payload = json.dumps({
+            "error": [[{} for _ in range(2500)], ["unreachable_past_budget"]],
+            "message": "top-level fallback ok",
+        })
+        jv_wide = JsonValue()
+        assert JsonReader().parse(s(wide_budget_payload), jv_wide)
+        assert mod.call("getErrorMessage", jv_wide).to_str() == "top-level fallback ok", "wide error array should stop at 2000 nodes and allow top-level message"
+
+        jv_wide_no_msg = JsonValue()
+        assert JsonReader().parse(s(json.dumps({"error": [[{} for _ in range(2500)], ["unreachable_past_budget"]]})), jv_wide_no_msg)
+        assert mod.call("getErrorMessage", jv_wide_no_msg).to_str() == "", "wide error array without fallback should stop at 2000 nodes"
+
+        # Round 8.5 follow-up 1b: choices share the visitedNodes budget with root["error"].
+        shared_choices_payload = json.dumps({
+            "error": [{} for _ in range(1500)],
+            "choices": [
+                {"error": [{} for _ in range(600)]},
+                {"error": ["unreachable_choice_error"]},
+            ],
+        })
+        jv_shared = JsonValue()
+        assert JsonReader().parse(s(shared_choices_payload), jv_shared)
+        assert mod.call("getErrorMessage", jv_shared).to_str() == "", "choices must share visitedNodes budget with root error"
+
+        # Round 8.5 follow-up 1c: direct ExtractErrorDetailMessage respects 2000-node budget.
+        jv_detail_budget = JsonValue()
+        assert JsonReader().parse(s(json.dumps([[{} for _ in range(2100)], "unreachable_detail"])), jv_detail_budget)
+        assert mod.call("ExtractErrorDetailMessage", jv_detail_budget).to_str() == "", "ExtractErrorDetailMessage must stop at 2000 nodes"
+
+        # Round 8.5 follow-up 2: authorization= whitespace, proxy_authorization=, and URL-encoded %3D/%3d redaction.
+        for raw, expected in (
+            ("authorization = my_secret", "authorization = [REDACTED]"),
+            ("authorization\t=\tBasic dXNlcjpwYXNz", "authorization\t=\tBasic [REDACTED]"),
+            ("proxy-authorization = my_proxy_secret", "proxy-authorization = [REDACTED]"),
+            ('"authorization" = "my_secret"', '"authorization" = "[REDACTED]"'),
+            ("proxy_authorization=my_proxy_secret", "proxy_authorization=[REDACTED]"),
+            ('"proxy_authorization"="my_proxy_secret"', '"proxy_authorization"="[REDACTED]"'),
+            ("'proxy_authorization'='Basic dXNlcjpwYXNz'", "'proxy_authorization'='Basic [REDACTED]'"),
+            ("authorization%3Dmy_secret", "authorization%3D[REDACTED]"),
+            ("authorization%3dmy_secret", "authorization%3d[REDACTED]"),
+            ("proxy-authorization%3Dmy_proxy_secret", "proxy-authorization%3D[REDACTED]"),
+            ("proxy_authorization%3Dmy_secret", "proxy_authorization%3D[REDACTED]"),
+            ("https://example.com/?a=1&authorization%3Dmy_secret&b=2", "https://example.com/?a=1&authorization%3D[REDACTED]&b=2"),
+            ('"authorization"%3D"my_secret"', '"authorization"%3D"[REDACTED]"'),
+            ("authorization%3DBasic%20dXNlcjpwYXNz&b=2", "authorization%3D[REDACTED]&b=2"),
+            ("authorization%3D", "authorization%3D"),
+            ("myauthorization%3Dkeep", "myauthorization%3Dkeep"),
+        ):
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"R8.5f2 {raw!r}: got {red!r}, expected {expected!r}"
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"R8.5f2 not idempotent: {red!r}"
+
+        # Round 8.5 follow-up 3: IsWindowsPathTokenSpan stops/clamps before opening HTML tags (<b>, <br>).
+        for src, expected_parts in (
+            ("C:\\dir<br>\\NNext", ["<br>", "\\N"]),
+            ("C:\\dir<b>\\NNext</b>", ["<b>", "\\N", "</b>"]),
+            ("C:\\dir\\New<br>\\NNext", ["<br>", "\\N"]),
+        ):
+            t_arr, p_arr = ASArray(), ASArray()
+            ov = Box(False)
+            prot = mod.call("ProtectMarkup", s(src), t_arr, p_arr, ov).to_str()
+            got_parts = [p.to_str() for p in p_arr._items]
+            assert not ov.v and got_parts == expected_parts, f"R8.5f3 {src!r}: prot={prot!r} parts={got_parts!r}"
+
     runner.check("AngelScript runtime semantics (ASString, ASIntArray, JsonValue, int div/mod)", test_runtime_semantics)
     runner.check("ToAsciiLower (ASCII, Turkish locale safety, UTF-8 passthrough)", test_to_ascii_lower)
     runner.check("SanitizeApiKey & SanitizeHeaderValue (allowlists, NBSP/ZWSP, 4096/8192 caps)", test_sanitize_api_key_and_header)
