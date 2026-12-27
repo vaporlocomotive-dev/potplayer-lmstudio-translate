@@ -53,7 +53,7 @@ Get-ChildItem -LiteralPath . | Unblock-File
 C:\Program Files\DAUM\PotPlayer\Extension\Subtitle\Translate\SubtitleTranslate - LM Studio.as.bak-codex-yyyyMMdd-HHmmssfff-<8hex>
 ```
 
-- `Hidden`/`System` 속성의 원본·대상 파일, 리파스 포인트(심볼릭 링크/정션), UNC/네트워크 경로(`\\server\share`), NTFS 대체 데이터 스트림(`:`), 장치/확장 경로 접두사(`\\?\`, `\\.\`, 해석할 수 없는 `Volume{...}`·`GLOBALROOT` 별칭은 오류 로그를 쓰지 않고 안전하게 실패), Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), 끝 점/공백 경로 세그먼트, 와일드카드, 동일 파일 충돌(Windows 8.3 짧은 이름 별칭 포함)을 거부합니다.
+- `Hidden`/`System` 속성의 원본·대상 파일, 리파스 포인트(심볼릭 링크/정션), UNC/네트워크 경로(`\\server\share`), NTFS 대체 데이터 스트림(`:`), 장치/확장 경로 접두사(`\\?\`, `\\.\`, 해석할 수 없는 Win32 장치 네임스페이스 별칭 `Volume{...}`·`GLOBALROOT`·`DosDevices`·`GLOBAL`·`HarddiskVolume*` 등은 오류 로그를 쓰지 않고 안전하게 실패), Windows 예약 장치 이름(`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`–`COM9`, `LPT1`–`LPT9`, 위첨자 `COM¹`–`COM³`·`LPT¹`–`LPT³`), 끝 점/공백 경로 세그먼트, 와일드카드, 동일 파일 충돌(Windows 8.3 짧은 이름 별칭 포함)을 거부합니다.
 
 설치 후 PotPlayer를 재시작하세요.
 
@@ -135,7 +135,7 @@ int MaxCacheItems = 256;
 - `ProtectSubtitleMarkup`은 허용 목록 기반 자막 HTML/WebVTT 태그(`<i>`, `</font>` 등), ASS/SSA 제어코드(`{\an8}` 등), ASS `\N`·`\n`·`\h` 이스케이프를 최대 128개의 `ProtectionTokens` 임시 토큰으로 보호합니다. 자막에 보호해야 할 마크업 조각이 `128`개를 초과하면(`>128`) 일부만 보호한 채 전송하지 않고 HTTP 요청 전에 안전하게 번역을 중단합니다. 열기/닫기 쌍 검증·교차/비-LIFO HTML 태그 쌍 거부와 일반 `__POT_TAG_*__` 환각 토큰 감지를 유지한 채 독립 마크업 구간의 자연스러운 대상 언어 어순 재배치를 허용하며, `<br>` 태그 변형(탭·여러 공백 포함)을 줄바꿈으로 정규화하고, 중첩 깊이까지 처리하는 `<think>` / `<thought>` 블록 제거(주변 가시 텍스트는 보존하되 닫히지 않았거나 불일치하는 태그는 계속 거부)를 수행하며, 비가시 콘텐츠 파트(`refusal`, `summary`, `summary_text`, `thinking`, `reasoning`, `thought`)를 걸러내고, 영문 콜론 보호 장치가 적용된 고정점(fixed-point) 래퍼 정리와 접두 퍼센트(prefix-percent)·타이포그래피/비ASCII 문장부호(CJK 구분자, 수학·통화 기호, 유럽식 낮은 따옴표 포함) 오탐을 걸러내는 URL 인코딩 휴리스틱(`%20`, `%10-%20`, 따옴표/대시로 감싼 퍼센트 같은 일반 표현은 보존하면서 연결되거나 복합적으로 나타난 URL 인코딩 출력은 계속 감지)을 적용하며, 마크업만 남거나 복구 불가능한 출력은 표시하거나 캐시하지 않고 거부합니다.
 - `EnableQualityRetry`는 `%20`, 설명문, Markdown, 보호 토큰 누락/손상 같은 이상 출력이 감지될 때 다시 요청합니다(`MaxQualityRetries`는 `0`–`5` 범위로 제한).
 - `EnableSubtitleCache`는 같은 URL·모델·원본/대상 언어에서 반복되는 자막에 대해 로그아웃 또는 확장 언로드 전까지 이전 번역을 재사용합니다(`MaxCacheItems`는 `0`–`4096` 범위로 제한되며 `<= 0`이면 캐시를 끕니다). 확장 언로드 시 `OnFinalize()`가 메모리 내 자격 증명과 캐시를 비웁니다.
-- `DebugMode`는 문제를 찾을 때만 켜세요. 실패 메시지가 자막으로 보일 수 있으며(최대 `512` UTF-8 바이트), 활성 API 키·접두사 토큰(`sk-lm-`, `sk-or-`, `sk-proj-`, `sk-ant-`, `sk-svcacct-`, `gsk_`, `hf_`, `xai-`, `ghp_`, `gho_`, `github_pat_` 및 접미사가 16자 이상인 일반 `sk-` 토큰)·`Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` 전체 값·`Bearer` 인증 정보(`Bearer token="..."` 순서 처리 포함)·URL 사용자 정보(`user:pa;ss@`, 사용자 정보 내 `'`, 이스케이프된 `:\/\/` 포함)·따옴표로 감싼 `=` 키-값 인증 정보·JSON 이스케이프 따옴표/`api_key` 필드는 `[REDACTED]`로 가립니다.
+- `DebugMode`는 문제를 찾을 때만 켜세요. 실패 메시지가 자막으로 보일 수 있으며(최대 `512` UTF-8 바이트), 활성 API 키·접두사 토큰(`sk-lm-`, `sk-or-`, `sk-proj-`, `sk-ant-`, `sk-svcacct-`, `gsk_`, `hf_`, `xai-`, `ghp_`, `gho_`, `github_pat_` 및 접미사가 16자 이상인 일반 `sk-` 토큰)·`Authorization` / `Proxy-Authorization` / `Cookie` / `Set-Cookie` 전체 값·`Bearer` 인증 정보(`Bearer token="..."` 순서 처리 포함)·URL 사용자 정보(`user:pa;ss@`, 사용자 정보 내 `'`, 이스케이프된 `:\/\/` 포함)·큰따옴표/작은따옴표/백틱으로 감싼 키-값 인증 정보 및 `cookie=` / `set-cookie=`·`bearer:` / `bearer=` 형식·JSON 이스케이프 따옴표/`api_key` 필드는 `[REDACTED]`로 가립니다.
 - 모델 응답이 느리지만 결국 성공한다면 `RequestTimeoutMs`를 늘려 보세요(양수일 때 `1000`–`300000` ms 범위로 제한되며 `<= 0`이면 `30000`을 사용합니다).
 
 ## 릴리즈 zip 만들기
@@ -150,7 +150,7 @@ int MaxCacheItems = 256;
 dist\potplayer-lmstudio-translate.zip
 ```
 
-zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개), 대소문자 구분 파일명, 모든 항목의 SHA-256 다이제스트를 검증합니다. 또한 `-OutputDir`은 설치 스크립트와 동일한 경로 안전 검사(UNC/네트워크 경로, 리파스 포인트, 동일 파일 충돌 거부 포함)로 검증하며, `Hidden`/`System` 원본 파일 패키징을 거부합니다. 포함되는 파일은 다음과 같습니다.
+zip은 임시 아카이브를 통해 원자적으로 생성되며 정확한 평면 항목 수(5개), 대소문자 구분 파일명, 모든 항목의 SHA-256 다이제스트를 검증합니다. 또한 `-OutputDir`에 경로 안전 검사(UNC/네트워크 경로, 리파스 포인트, `-OutputDir` 위치의 기존 파일, 아카이브 경로의 기존 디렉터리 거부 포함)를 적용하며, `Hidden`/`System` 속성의 출력 디렉터리·원본 파일·기존 릴리즈 아카이브를 거부합니다. 포함되는 파일은 다음과 같습니다.
 
 - `SubtitleTranslate - LM Studio.as`
 - `install_lmstudio_translator.ps1`

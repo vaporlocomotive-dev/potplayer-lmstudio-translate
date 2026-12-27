@@ -555,6 +555,22 @@ try {
 		Assert-NoTempFilesInDir -DirectoryPath $outDir
 	}
 
+	Invoke-Test "Build: Hidden OutputDir rejected before archive creation" {
+		$outDir = Join-Path -Path $buildBase -ChildPath "hidden-out-dir"
+		[System.IO.Directory]::CreateDirectory($outDir) | Out-Null
+		[System.IO.File]::SetAttributes($outDir, [System.IO.FileAttributes]::Hidden)
+		try {
+			$res = Invoke-ScriptFile -ScriptPath $script:BuildScript -ScriptArgs @("-OutputDir", $outDir)
+			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit when OutputDir is Hidden"
+			$unwrapped = $res.Combined -replace '\r?\n', ''
+			Assert-True ($unwrapped -match "Refusing to write release archive into Hidden or System output directory") "Expected Hidden OutputDir rejection message. Output: $($res.Combined)"
+			Assert-True (-not (Test-Path -LiteralPath (Join-Path -Path $outDir -ChildPath "potplayer-lmstudio-translate.zip") -PathType Leaf)) "No archive must be created inside Hidden OutputDir"
+		}
+		finally {
+			[System.IO.File]::SetAttributes($outDir, [System.IO.FileAttributes]::Normal)
+		}
+	}
+
 	Invoke-Test "Build: Hidden source file rejected before archive creation" {
 		$sandboxDir = Join-Path -Path $buildBase -ChildPath "hidden-source-sandbox"
 		$outDir = Join-Path -Path $buildBase -ChildPath "hidden-source-out"
@@ -1063,7 +1079,7 @@ Write-Output `$expanded
 		}
 	}
 
-	Invoke-Test "Install: Test-UnresolvableDeviceAlias flags Volume and GLOBALROOT aliases only" {
+	Invoke-Test "Install: Test-UnresolvableDeviceAlias flags non-drive Win32 device aliases" {
 		$paths = @(
 			'\\?\Volume{00000000-0000-0000-0000-000000000000}\file.as',
 			'\\.\Volume{00000000-0000-0000-0000-000000000000}\file.as',
@@ -1073,18 +1089,28 @@ Write-Output `$expanded
 			'Microsoft.PowerShell.Core\FileSystem::\\.\Volume{00000000-0000-0000-0000-000000000000}\file.as',
 			('\\?\' + '\\?\' + 'Volume{00000000-0000-0000-0000-000000000000}\file.as'),
 			'//?/GLOBALROOT/Device/HarddiskVolume1/file.as',
+			'\\.\DosDevices\C:\src.as',
+			'\\?\DosDevices\C:\src.as',
+			'\\.\GLOBAL\C:\src.as',
+			'\\?\HarddiskVolume1\src.as',
+			'\\?\BootPartition\src.as',
+			'\\.\PhysicalDrive0',
+			'\\.\pipe\foo',
+			'FileSystem::\\.\DosDevices\C:\src.as',
+			'\\?\UNC\server\share\file.as',
+			'\\.\UNC\server\share\file.as',
 			'C:\tmp\Volume{test}\file.as',
 			'\\?\C:\tmp\Volume{1}\file.as',
 			'C:\tmp\GLOBALROOT\file.as'
 		)
-		$expected = @('True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'False', 'False', 'False')
+		$expected = @('True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'True', 'False', 'False', 'False', 'False', 'False')
 		$results = Invoke-UnresolvableDeviceAliasProbe -Paths $paths
 		for ($i = 0; $i -lt $paths.Length; $i++) {
 			Assert-Equal $expected[$i] $results[$i] "Unexpected Test-UnresolvableDeviceAlias result for '$($paths[$i])'"
 		}
 	}
 
-	Invoke-Test "Install: Get-BestEffortCollisionPath returns empty for Volume and GLOBALROOT device aliases" {
+	Invoke-Test "Install: Get-BestEffortCollisionPath returns empty for unresolvable device aliases" {
 		$caseDir = Join-Path -Path $instBase -ChildPath "collision-device-alias"
 		[System.IO.Directory]::CreateDirectory($caseDir) | Out-Null
 		$paths = @(
@@ -1094,7 +1120,12 @@ Write-Output `$expanded
 			'\\.\GLOBALROOT\Device\HarddiskVolume1\file.as',
 			'FileSystem::\\?\Volume{00000000-0000-0000-0000-000000000000}\file.as',
 			'//?/Volume{00000000-0000-0000-0000-000000000000}/file.as',
-			('\\?\' + '\\?\' + 'GLOBALROOT\Device\HarddiskVolume1\file.as')
+			('\\?\' + '\\?\' + 'GLOBALROOT\Device\HarddiskVolume1\file.as'),
+			'\\.\DosDevices\C:\src.as',
+			'\\.\GLOBAL\C:\src.as',
+			'\\?\HarddiskVolume1\src.as',
+			'\\.\pipe\foo',
+			'FileSystem::\\.\DosDevices\C:\src.as'
 		)
 		$results = Invoke-BestEffortCollisionPathProbe -Paths $paths -WorkingDirectory $caseDir
 		for ($i = 0; $i -lt $paths.Length; $i++) {

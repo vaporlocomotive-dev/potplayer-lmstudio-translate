@@ -266,9 +266,15 @@ function Test-UnresolvableDeviceAlias {
 		$candidate = $Matches[1]
 	}
 
+	$hadDevicePrefix = $false
 	while ($true) {
+		if ($candidate.StartsWith('\\?\UNC\', [System.StringComparison]::OrdinalIgnoreCase) -or
+			$candidate.StartsWith('\\.\UNC\', [System.StringComparison]::OrdinalIgnoreCase)) {
+			return $false
+		}
 		if ($candidate.StartsWith('\\?\', [System.StringComparison]::OrdinalIgnoreCase) -or
 			$candidate.StartsWith('\\.\', [System.StringComparison]::OrdinalIgnoreCase)) {
+			$hadDevicePrefix = $true
 			$remainder = $candidate.Substring(4)
 			if ($remainder.StartsWith('Volume{', [System.StringComparison]::OrdinalIgnoreCase) -or
 				$remainder.StartsWith('GLOBALROOT\', [System.StringComparison]::OrdinalIgnoreCase) -or
@@ -279,6 +285,10 @@ function Test-UnresolvableDeviceAlias {
 			continue
 		}
 		break
+	}
+
+	if ($hadDevicePrefix -and $candidate -notmatch '^[A-Za-z]:\\') {
+		return $true
 	}
 
 	return $false
@@ -677,8 +687,12 @@ try {
 			catch {
 				$verifyError = $_.Exception.Message
 				try {
+					Assert-NoReparsePoint -Path $DestinationPath -Name "Destination path"
 					if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
 						$rollbackDestAttrs = [System.IO.File]::GetAttributes($DestinationPath)
+						if ((($rollbackDestAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($rollbackDestAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
+							throw "Refusing to overwrite Hidden or System destination file during rollback: $DestinationPath"
+						}
 						if (($rollbackDestAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
 							[System.IO.File]::SetAttributes($DestinationPath, ($rollbackDestAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
 						}
