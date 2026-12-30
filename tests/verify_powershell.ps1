@@ -674,6 +674,8 @@ try {
 	Invoke-Test "Build: UNC and network paths rejected" {
 		$badOutputs = @(
 			"\\server\share\out",
+			"\\server\share",
+			"\\server\share\",
 			"//server/share/out"
 		)
 		foreach ($bad in $badOutputs) {
@@ -681,6 +683,20 @@ try {
 			Assert-True ($res.ExitCode -ne 0) "Expected non-zero exit for UNC OutputDir '$bad'"
 			$unwrapped = $res.Combined -replace '\r?\n', ''
 			Assert-True ($unwrapped -match "UNC or network path") "Expected UNC path rejection for '$bad'. Output: $($res.Combined)"
+		}
+	}
+
+	Invoke-Test "Build: isDriveRoot guard only exempts local Windows drive roots" {
+		$buildText = [System.IO.File]::ReadAllText($script:BuildScript)
+		Assert-True ($buildText -match "\`$isDriveRoot\s*=\s*\(\`$OutputDir -match '\^\[A-Za-z\]:\\\\\$'\)") "Expected build_release.ps1 to restrict isDriveRoot exemption to ^[A-Za-z]:\\$"
+		foreach ($root in @("C:\", "d:\")) {
+			$pRoot = [System.IO.Path]::GetPathRoot($root)
+			Assert-True (($root -match '^[A-Za-z]:\\$') -and (-not [string]::IsNullOrEmpty($pRoot)) -and [System.StringComparer]::OrdinalIgnoreCase.Equals($root, $pRoot)) "Expected '$root' to match isDriveRoot"
+		}
+		foreach ($nonRoot in @("\", "\\server\share", "\\server\share\", "C:\dir", "C:")) {
+			$pRoot = [System.IO.Path]::GetPathRoot($nonRoot)
+			$matched = ($nonRoot -match '^[A-Za-z]:\\$') -and (-not [string]::IsNullOrEmpty($pRoot)) -and [System.StringComparer]::OrdinalIgnoreCase.Equals($nonRoot, $pRoot)
+			Assert-True (-not $matched) "Expected '$nonRoot' NOT to match isDriveRoot"
 		}
 	}
 

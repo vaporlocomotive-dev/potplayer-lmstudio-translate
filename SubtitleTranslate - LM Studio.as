@@ -1093,7 +1093,9 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 		}
 	}
 
-	if (!sepChar.empty() && text.find(sepChar) < 0) return text;
+	bool hasSep = !sepChar.empty() && text.find(sepChar) >= 0;
+	bool hasEncodedEq = (sepChar == "=") && (text.find("%3D") >= 0 || text.find("%3d") >= 0);
+	if (!sepChar.empty() && !hasSep && !hasEncodedEq) return text;
 	if (!keyQuote.empty() && text.find(keyQuote) < 0) return text;
 
 	string mask = "[REDACTED]";
@@ -1180,14 +1182,17 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			{
 				sepPos++;
 			}
-			if (sepPos >= len || text.substr(sepPos, 1) != sepChar)
+			int sepLen = 0;
+			if (sepPos < len && text.substr(sepPos, 1) == sepChar) sepLen = 1;
+			else if (hasEncodedEq && sepPos + 2 < len && lower.substr(sepPos, 3) == "%3d") sepLen = 3;
+			if (sepLen == 0)
 			{
 				pos = afterCloseQuote;
 				continue;
 			}
 
 			matchStart = openQuoteStart;
-			matchEnd = sepPos + 1;
+			matchEnd = sepPos + sepLen;
 		}
 		else if (!sepChar.empty())
 		{
@@ -1209,14 +1214,17 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			{
 				sepPos++;
 			}
-			if (sepPos >= len || text.substr(sepPos, 1) != sepChar)
+			int sepLen = 0;
+			if (sepPos < len && text.substr(sepPos, 1) == sepChar) sepLen = 1;
+			else if (hasEncodedEq && sepPos + 2 < len && lower.substr(sepPos, 3) == "%3d") sepLen = 3;
+			if (sepLen == 0)
 			{
 				pos = idx + keyPart.length();
 				continue;
 			}
 
 			matchStart = idx;
-			matchEnd = sepPos + 1;
+			matchEnd = sepPos + sepLen;
 		}
 		else
 		{
@@ -1778,6 +1786,9 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "proxy-authorization=", true, true);
 	message = RedactAfterPrefix(message, "\"proxy-authorization\"=", true, true);
 	message = RedactAfterPrefix(message, "'proxy-authorization'=", true, true);
+	message = RedactAfterPrefix(message, "proxy_authorization=", true, true);
+	message = RedactAfterPrefix(message, "\"proxy_authorization\"=", true, true);
+	message = RedactAfterPrefix(message, "'proxy_authorization'=", true, true);
 	message = RedactAfterPrefix(message, "cookie=", true, false);
 	message = RedactAfterPrefix(message, "\"cookie\"=", true, false);
 	message = RedactAfterPrefix(message, "'cookie'=", true, false);
@@ -2116,14 +2127,14 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 	int relSlash = slashPos - tokStart;
 	if (relSlash < start) return false;
 
-	// Do not extend Windows path classification past a closing HTML tag or ASS override block.
+	// Do not extend Windows path classification past an HTML tag or ASS override block.
 	int scanPos = start;
 	while (scanPos < relSlash)
 	{
-		if (scanPos + 1 < tLen && tok.substr(scanPos, 2) == "</")
+		if (tok.substr(scanPos, 1) == "<")
 		{
-			int closeEnd = FindHtmlTagEnd(tok, scanPos);
-			if (closeEnd >= scanPos)
+			int tagEnd = FindHtmlTagEnd(tok, scanPos);
+			if (tagEnd >= scanPos)
 			{
 				tokEnd = tokStart + scanPos;
 				return false;
@@ -2141,20 +2152,20 @@ bool IsWindowsPathTokenSpan(string text, int slashPos, int &out tokEnd)
 		scanPos++;
 	}
 
-	// Clamp cached tokEnd before any subsequent closing HTML tag or ASS override in the same token.
+	// Clamp cached tokEnd before any subsequent HTML tag or ASS override in the same token.
 	int tailPos = relSlash + 1;
-	while (tailPos + 1 < tLen)
+	while (tailPos < tLen)
 	{
-		if (tok.substr(tailPos, 2) == "</")
+		if (tok.substr(tailPos, 1) == "<")
 		{
-			int closeEnd = FindHtmlTagEnd(tok, tailPos);
-			if (closeEnd >= tailPos)
+			int tagEnd = FindHtmlTagEnd(tok, tailPos);
+			if (tagEnd >= tailPos)
 			{
 				tokEnd = tokStart + tailPos;
 				break;
 			}
 		}
-		if (tok.substr(tailPos, 2) == "{\\")
+		if (tailPos + 1 < tLen && tok.substr(tailPos, 2) == "{\\")
 		{
 			int assEnd = FindAssTagEnd(tok, tailPos);
 			if (assEnd >= tailPos)
@@ -3048,39 +3059,48 @@ string ExtractNonEmptyJsonString(JsonValue node)
 	return probe.empty() ? "" : value;
 }
 
-string ExtractErrorDetailMessage(JsonValue detailNode, int depth = 0)
+string ExtractErrorDetailMessageBudget(JsonValue detailNode, int depth, int &inout visitedNodes)
 {
-	if (depth > 8) return "";
+	if (depth > 8 || visitedNodes >= 2000) return "";
+	visitedNodes++;
 	string detail = ExtractNonEmptyJsonString(detailNode);
 	if (!detail.empty()) return detail;
 
 	if (detailNode.isObject())
 	{
-		return ExtractErrorObjectMessage(detailNode, depth + 1);
+		return ExtractErrorObjectMessageBudget(detailNode, depth + 1, visitedNodes);
 	}
 	if (detailNode.isArray())
 	{
 		for (int i = 0, len = detailNode.size(); i < len; i++)
 		{
-			string itemMsg = ExtractErrorDetailMessage(detailNode[i], depth + 1);
+			if (visitedNodes >= 2000) return "";
+			string itemMsg = ExtractErrorDetailMessageBudget(detailNode[i], depth + 1, visitedNodes);
 			if (!itemMsg.empty()) return itemMsg;
 		}
 	}
 	return "";
 }
 
-string ExtractErrorObjectMessage(JsonValue errNode, int depth = 0)
+string ExtractErrorDetailMessage(JsonValue detailNode, int depth = 0)
 {
-	if (depth > 8) return "";
+	int visited = 0;
+	return ExtractErrorDetailMessageBudget(detailNode, depth, visited);
+}
+
+string ExtractErrorObjectMessageBudget(JsonValue errNode, int depth, int &inout visitedNodes)
+{
+	if (depth > 8 || visitedNodes >= 2000) return "";
+	visitedNodes++;
 	if (errNode.isObject())
 	{
 		string message = ExtractNonEmptyJsonString(errNode["message"]);
 		if (!message.empty()) return message;
 
-		string detail = ExtractErrorDetailMessage(errNode["detail"], depth + 1);
+		string detail = ExtractErrorDetailMessageBudget(errNode["detail"], depth + 1, visitedNodes);
 		if (!detail.empty()) return detail;
 
-		string nestedErr = ExtractErrorDetailMessage(errNode["error"], depth + 1);
+		string nestedErr = ExtractErrorDetailMessageBudget(errNode["error"], depth + 1, visitedNodes);
 		if (!nestedErr.empty()) return nestedErr;
 
 		string msgStr = ExtractNonEmptyJsonString(errNode["msg"]);
@@ -3109,11 +3129,18 @@ string ExtractErrorObjectMessage(JsonValue errNode, int depth = 0)
 	return ExtractNonEmptyJsonString(errNode);
 }
 
+string ExtractErrorObjectMessage(JsonValue errNode, int depth = 0)
+{
+	int visited = 0;
+	return ExtractErrorObjectMessageBudget(errNode, depth, visited);
+}
+
 string getErrorMessage(JsonValue root, bool allowTopLevelFallback = true)
 {
 	if (root.isObject())
 	{
-		string rootErr = ExtractErrorDetailMessage(root["error"]);
+		int visited = 0;
+		string rootErr = ExtractErrorDetailMessageBudget(root["error"], 0, visited);
 		if (!rootErr.empty()) return rootErr;
 
 		JsonValue choices = root["choices"];
@@ -3121,17 +3148,21 @@ string getErrorMessage(JsonValue root, bool allowTopLevelFallback = true)
 		{
 			for (int i = 0, len = choices.size(); i < len; i++)
 			{
+				if (visited >= 2000) break;
 				JsonValue choice = choices[i];
 				if (!choice.isObject()) continue;
-				string choiceErr = ExtractErrorDetailMessage(choice["error"]);
+				string choiceErr = ExtractErrorDetailMessageBudget(choice["error"], 0, visited);
 				if (!choiceErr.empty()) return choiceErr;
 			}
 		}
 
 		if (allowTopLevelFallback)
 		{
-			string detailMsg = ExtractErrorDetailMessage(root["detail"]);
-			if (!detailMsg.empty()) return detailMsg;
+			if (visited < 2000)
+			{
+				string detailMsg = ExtractErrorDetailMessageBudget(root["detail"], 0, visited);
+				if (!detailMsg.empty()) return detailMsg;
+			}
 
 			string rootMsg = ExtractNonEmptyJsonString(root["message"]);
 			if (!rootMsg.empty()) return rootMsg;

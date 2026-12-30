@@ -196,7 +196,7 @@ Assert-NoReparsePoint -Path $OutputDir -Name "Output directory"
 
 if (Test-Path -LiteralPath $OutputDir -PathType Container) {
 	$outputDirRoot = [System.IO.Path]::GetPathRoot($OutputDir)
-	$isDriveRoot = (-not [string]::IsNullOrEmpty($outputDirRoot)) -and [System.StringComparer]::OrdinalIgnoreCase.Equals($OutputDir, $outputDirRoot)
+	$isDriveRoot = ($OutputDir -match '^[A-Za-z]:\\$') -and (-not [string]::IsNullOrEmpty($outputDirRoot)) -and [System.StringComparer]::OrdinalIgnoreCase.Equals($OutputDir, $outputDirRoot)
 	if (-not $isDriveRoot) {
 		$existingOutputDirAttrs = [System.IO.File]::GetAttributes($OutputDir)
 		if ((($existingOutputDirAttrs -band [System.IO.FileAttributes]::Hidden) -ne 0) -or (($existingOutputDirAttrs -band [System.IO.FileAttributes]::System) -ne 0)) {
