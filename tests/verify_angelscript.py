@@ -5054,6 +5054,34 @@ def run_behavioral_checks(runner: TestRunner, mod: ASModule) -> None:
             assert red == expected, f"R8.5f2 {raw!r}: got {red!r}, expected {expected!r}"
             assert mod.call("RedactSecrets", s(red)).to_str() == red, f"R8.5f2 not idempotent: {red!r}"
 
+        # Post-merge audit follow-up: quoted/backtick proxy_authorization:, URL-encoded %3A/%3a,
+        # and non-object choices counting against the shared 2000-node error budget.
+        for raw, expected in (
+            ('{"proxy_authorization": "my_proxy_secret"}', '{"proxy_authorization": "[REDACTED]"}'),
+            ("{'proxy_authorization': 'my_proxy_secret'}", "{'proxy_authorization': '[REDACTED]'}"),
+            ('{"proxy_authorization": "Basic dXNlcjpwYXNz"}', '{"proxy_authorization": "Basic [REDACTED]"}'),
+            ("{'proxy_authorization': 'Basic dXNlcjpwYXNz'}", "{'proxy_authorization': 'Basic [REDACTED]'}"),
+            ("`proxy_authorization`: `my_proxy_secret`", "`proxy_authorization`: [REDACTED]"),
+            ('log: \\"proxy_authorization\\": \\"my_secret2\\"', 'log: \\"proxy_authorization\\": \\"[REDACTED]\\"'),
+            ("authorization%3ABasic%20dXNlcjpwYXNz", "authorization%3A[REDACTED]"),
+            ("authorization%3Amy_secret", "authorization%3A[REDACTED]"),
+            ("authorization%3amy_secret", "authorization%3a[REDACTED]"),
+            ("proxy-authorization%3Amy_proxy_secret", "proxy-authorization%3A[REDACTED]"),
+            ("proxy_authorization%3Amy_proxy_secret", "proxy_authorization%3A[REDACTED]"),
+            ("x-api-key%3Amy_secret", "x-api-key%3A[REDACTED]"),
+            ("cookie%3Asid=secret123", "cookie%3A[REDACTED]"),
+            ('"authorization"%3A"my_secret"', '"authorization"%3A"[REDACTED]"'),
+            ("http%3A%2F%2Fexample.com", "http%3A%2F%2Fexample.com"),
+        ):
+            red = mod.call("RedactSecrets", s(raw)).to_str()
+            assert red == expected, f"AuditR9 {raw!r}: got {red!r}, expected {expected!r}"
+            assert mod.call("RedactSecrets", s(red)).to_str() == red, f"AuditR9 not idempotent: {red!r}"
+
+        jv_null_choices = JsonValue()
+        null_choices_payload = json.dumps({"choices": [None] * 2100 + [{"error": "unreachable_after_nulls"}]})
+        assert JsonReader().parse(s(null_choices_payload), jv_null_choices)
+        assert mod.call("getErrorMessage", jv_null_choices).to_str() == "", "non-object choices must count toward 2000-node budget"
+
         # Round 8.5 follow-up 3: IsWindowsPathTokenSpan stops/clamps before opening HTML tags (<b>, <br>).
         for src, expected_parts in (
             ("C:\\dir<br>\\NNext", ["<br>", "\\N"]),
