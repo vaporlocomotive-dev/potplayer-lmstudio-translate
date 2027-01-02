@@ -1094,8 +1094,19 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 	}
 
 	bool hasSep = !sepChar.empty() && text.find(sepChar) >= 0;
-	bool hasEncodedEq = (sepChar == "=") && (text.find("%3D") >= 0 || text.find("%3d") >= 0);
-	if (!sepChar.empty() && !hasSep && !hasEncodedEq) return text;
+	string encodedSepLower = "";
+	bool hasEncodedSep = false;
+	if (sepChar == "=" && (text.find("%3D") >= 0 || text.find("%3d") >= 0))
+	{
+		encodedSepLower = "%3d";
+		hasEncodedSep = true;
+	}
+	else if (sepChar == ":" && (text.find("%3A") >= 0 || text.find("%3a") >= 0))
+	{
+		encodedSepLower = "%3a";
+		hasEncodedSep = true;
+	}
+	if (!sepChar.empty() && !hasSep && !hasEncodedSep) return text;
 	if (!keyQuote.empty() && text.find(keyQuote) < 0) return text;
 
 	string mask = "[REDACTED]";
@@ -1184,7 +1195,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			}
 			int sepLen = 0;
 			if (sepPos < len && text.substr(sepPos, 1) == sepChar) sepLen = 1;
-			else if (hasEncodedEq && sepPos + 2 < len && lower.substr(sepPos, 3) == "%3d") sepLen = 3;
+			else if (hasEncodedSep && sepPos + 2 < len && lower.substr(sepPos, 3) == encodedSepLower) sepLen = 3;
 			if (sepLen == 0)
 			{
 				pos = afterCloseQuote;
@@ -1216,7 +1227,7 @@ string RedactAfterPrefix(string text, string prefixLower, bool requireBoundary, 
 			}
 			int sepLen = 0;
 			if (sepPos < len && text.substr(sepPos, 1) == sepChar) sepLen = 1;
-			else if (hasEncodedEq && sepPos + 2 < len && lower.substr(sepPos, 3) == "%3d") sepLen = 3;
+			else if (hasEncodedSep && sepPos + 2 < len && lower.substr(sepPos, 3) == encodedSepLower) sepLen = 3;
 			if (sepLen == 0)
 			{
 				pos = idx + keyPart.length();
@@ -1732,6 +1743,9 @@ string RedactSecrets(string message)
 	message = RedactAfterPrefix(message, "proxy-authorization:", true, true, true);
 	message = RedactAfterPrefix(message, "\"proxy-authorization\":", true, true, true);
 	message = RedactAfterPrefix(message, "'proxy-authorization':", true, true, true);
+	message = RedactAfterPrefix(message, "proxy_authorization:", true, true, true);
+	message = RedactAfterPrefix(message, "\"proxy_authorization\":", true, true, true);
+	message = RedactAfterPrefix(message, "'proxy_authorization':", true, true, true);
 	message = RedactAfterPrefix(message, "cookie:", true, false, true);
 	message = RedactAfterPrefix(message, "\"cookie\":", true, false, true);
 	message = RedactAfterPrefix(message, "'cookie':", true, false, true);
@@ -3150,7 +3164,11 @@ string getErrorMessage(JsonValue root, bool allowTopLevelFallback = true)
 			{
 				if (visited >= 2000) break;
 				JsonValue choice = choices[i];
-				if (!choice.isObject()) continue;
+				if (!choice.isObject())
+				{
+					visited++;
+					continue;
+				}
 				string choiceErr = ExtractErrorDetailMessageBudget(choice["error"], 0, visited);
 				if (!choiceErr.empty()) return choiceErr;
 			}
